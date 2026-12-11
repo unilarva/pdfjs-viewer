@@ -24,7 +24,7 @@ the package's default theme.
 - **Your UI, your framework:** use the complete responsive UI, select generated controls,
   bind custom markup, or embed a headless document surface. No framework adapter is required.
 - **Comfortable reading across devices:** automatic single-page and book-style spreads,
-  touch and touchpad pinch zoom, drag-to-scroll, rotation, viewer-scoped keyboard shortcuts,
+  touch and touchpad pinch zoom, one-finger touch zoom, drag-to-scroll, rotation, viewer-scoped keyboard shortcuts,
   and document-local Back/Forward.
 - **Adaptive, high-DPI rendering:** visible pages take priority, configurable profiles bound
   viewer-managed raster memory, and automatic detail overlays improve resolution at high zoom.

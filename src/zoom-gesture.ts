@@ -3,7 +3,7 @@
 
 /**
  * Private transient-zoom input state machine: anchor tracking, CSS-transform
- * computation, wheel/WebKit/pointer input sessions, touch-scroll lock, and commit intent.
+ * computation, wheel/pinch/one-finger input sessions, touch-scroll lock, and commit intent.
  * This emitted module is for package maintainers and is not a supported consumer
  * subpath or package-root export.
  *
@@ -45,6 +45,12 @@ const STEPPED_WHEEL_ZOOM_DURATION_MS = 100;
 const STEPPED_WHEEL_ZOOM_SENSITIVITY = 0.001;
 const TOUCHPAD_PINCH_ZOOM_SENSITIVITY = 0.0011;
 const WHEEL_ZOOM_COMMIT_IDLE_MS = 216;
+const ONE_FINGER_TAP_MS = 300;
+const ONE_FINGER_TAP_RADIUS_PX = 28;
+const ONE_FINGER_HOLD_MS = 100;
+const ONE_FINGER_DRAG_START_MS = 450;
+const ONE_FINGER_DRAG_SLOP_PX = 8;
+const ONE_FINGER_ZOOM_SENSITIVITY = Math.LN2 / 120;
 
 function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
@@ -95,6 +101,12 @@ interface ZoomCommitResult {
   centerClient: { x: number; y: number };
 }
 
+interface TouchSample {
+  x: number;
+  y: number;
+  time: number;
+}
+
 export class ZoomGestureController {
   readonly #platform: ZoomGesturePlatform;
   #sessionActive = false;
@@ -137,6 +149,10 @@ export class ZoomGestureController {
   #touchPointers = new Map<number, { x: number; y: number }>();
   #pinchStartDistance = 0;
   #pointerPinchActive = false;
+  #oneFingerPress: (TouchSample & { id: number; secondTap: boolean; confirmed: boolean }) | null =
+    null;
+  #lastTap: TouchSample | null = null;
+  #oneFingerZoomActive = false;
 
   constructor(platform: ZoomGesturePlatform) {
     this.#platform = platform;
@@ -166,6 +182,15 @@ export class ZoomGestureController {
   /** Whether native pinch input should suppress selection and native touch scrolling. */
   get pinchInputActive(): boolean {
     return this.#webKitGestureActive || this.#touchPointers.size >= 2;
+  }
+
+  /** Whether any touch zoom owns scrolling and selection. */
+  get touchZoomInputActive(): boolean {
+    return this.pinchInputActive || this.#oneFingerZoomActive;
+  }
+
+  get oneFingerZoomActive(): boolean {
+    return this.#oneFingerZoomActive;
   }
 
   /** Whether pointer input, rather than another transient source, owns the session. */
@@ -207,7 +232,7 @@ export class ZoomGestureController {
     startSession: (center: { x: number; y: number }) => boolean,
     requestCommit: () => void,
   ): void {
-    if (this.#webKitGestureActive) return;
+    if (this.#webKitGestureActive || this.#oneFingerZoomActive) return;
     if (!this.#sessionActive) {
       this.#wheelStarted = false;
       if (!startSession(sample.center)) return;
@@ -286,12 +311,29 @@ export class ZoomGestureController {
 
   /** Tracks an admitted touch pointer and starts a two-pointer pinch when appropriate. */
   pointerDown(
-    pointer: Readonly<{ id: number; x: number; y: number }>,
+    pointer: Readonly<{ id: number; x: number; y: number; time?: number }>,
     host: ZoomGestureHost,
     startSession: (center: { x: number; y: number }) => boolean,
   ): boolean {
     if (this.#webKitGestureActive) return false;
     this.#touchPointers.set(pointer.id, { x: pointer.x, y: pointer.y });
+    const lastTap = this.#lastTap;
+    this.interruptOneFingerPress();
+    const { id, x, y, time } = pointer;
+    // Only the facade's eligible presses supply a timestamp for tap recognition.
+    if (time !== undefined && this.#touchPointers.size === 1 && !this.#sessionActive) {
+      this.#oneFingerPress = {
+        id,
+        x,
+        y,
+        time,
+        confirmed: false,
+        secondTap:
+          !!lastTap &&
+          time - lastTap.time <= ONE_FINGER_TAP_MS &&
+          Math.hypot(x - lastTap.x, y - lastTap.y) <= ONE_FINGER_TAP_RADIUS_PX,
+      };
+    }
     if (this.#touchPointers.size !== 2 || this.#pointerPinchActive) return false;
     const [a, b] = [...this.#touchPointers.values()];
     this.#pinchStartDistance = Math.hypot(a.x - b.x, a.y - b.y);
@@ -308,11 +350,23 @@ export class ZoomGestureController {
 
   /** Coalesces an admitted touch-pointer move into the active pinch session. */
   pointerMove(
-    pointer: Readonly<{ id: number; x: number; y: number }>,
+    pointer: Readonly<{ id: number; x: number; y: number; time?: number }>,
     host: ZoomGestureHost,
   ): boolean {
     if (!this.#touchPointers.has(pointer.id)) return false;
     this.#touchPointers.set(pointer.id, { x: pointer.x, y: pointer.y });
+    const press = this.#oneFingerPress;
+    if (
+      press &&
+      !this.#oneFingerZoomActive &&
+      press.id === pointer.id &&
+      pointer.time !== undefined &&
+      (!press.secondTap || pointer.time - press.time < ONE_FINGER_HOLD_MS) &&
+      Math.hypot(pointer.x - press.x, pointer.y - press.y) >= ONE_FINGER_DRAG_SLOP_PX
+    ) {
+      // The browser may deliver pointer movement before its first substantial touchmove.
+      this.interruptOneFingerPress();
+    }
     if (
       !this.#pointerPinchActive ||
       this.#touchPointers.size !== 2 ||
@@ -332,13 +386,92 @@ export class ZoomGestureController {
     return true;
   }
 
-  /** Releases a touch pointer and requests a single commit when its pinch ends. */
-  pointerEnd(pointerId: number): boolean {
-    this.#touchPointers.delete(pointerId);
-    if (!this.#pointerPinchActive || this.#touchPointers.size >= 2) return false;
+  /** Records a stationary tap or reports which touch zoom session just ended. */
+  pointerEnd(pointerId: number, release?: TouchSample): "drag" | "pinch" | null {
+    if (!this.#touchPointers.delete(pointerId)) {
+      // An intervening touch outside the viewer (or intercepted by a child) breaks the tap pair.
+      this.#lastTap = null;
+      return null;
+    }
+    const press = this.#oneFingerPress;
+    if (press?.id === pointerId) {
+      if (this.interruptOneFingerPress()) return "drag";
+      if (
+        release &&
+        press.confirmed &&
+        !press.secondTap &&
+        release.time - press.time <= ONE_FINGER_TAP_MS &&
+        Math.hypot(release.x - press.x, release.y - press.y) < ONE_FINGER_DRAG_SLOP_PX
+      ) {
+        this.#lastTap = release;
+      }
+    }
+    if (!this.#pointerPinchActive || this.#touchPointers.size >= 2) return null;
     this.#pointerPinchActive = false;
     this.#pinchStartDistance = 0;
-    return this.#sessionActive;
+    return this.#sessionActive ? "pinch" : null;
+  }
+
+  /** Claims a qualifying vertical drag and schedules zoom around the fixed second-tap point. */
+  moveOneFingerPress(
+    touch: TouchSample,
+    host: ZoomGestureHost,
+    startSession: (center: { x: number; y: number }) => boolean,
+  ): boolean {
+    const press = this.#oneFingerPress;
+    if (!press?.confirmed) return false;
+    const dx = touch.x - press.x;
+    const dy = touch.y - press.y;
+    if (!this.#oneFingerZoomActive) {
+      if (Math.hypot(dx, dy) < ONE_FINGER_DRAG_SLOP_PX) return false;
+      const heldMs = touch.time - press.time;
+      if (
+        !press.secondTap ||
+        // A swipe that starts before the hold belongs to native scrolling.
+        heldMs < ONE_FINGER_HOLD_MS ||
+        Math.abs(dy) < ONE_FINGER_DRAG_SLOP_PX ||
+        Math.abs(dy) <= Math.abs(dx) ||
+        heldMs > ONE_FINGER_DRAG_START_MS ||
+        this.#sessionActive
+      ) {
+        this.interruptOneFingerPress();
+        return false;
+      }
+      this.lockTouchScroll(host);
+      if (!startSession({ x: press.x, y: press.y })) {
+        this.clearTouchScrollLock();
+        this.interruptOneFingerPress();
+        return false;
+      }
+      this.#oneFingerZoomActive = true;
+    }
+    const drag = Math.sign(dy) * Math.max(0, Math.abs(dy) - ONE_FINGER_DRAG_SLOP_PX);
+    this.schedule(
+      this.#baseScale * Math.exp(drag * ONE_FINGER_ZOOM_SENSITIVITY),
+      { x: press.x, y: press.y },
+      host,
+    );
+    return true;
+  }
+
+  /** Honors a descendant's touchstart veto without tracking a second contact lifecycle. */
+  confirmOneFingerPress(): void {
+    if (this.#oneFingerPress) this.#oneFingerPress.confirmed = true;
+  }
+
+  /** Drops remembered contacts when the input context can no longer deliver their release. */
+  discardTouchContacts(): void {
+    this.#touchPointers.clear();
+    this.interruptOneFingerPress();
+  }
+
+  /** Clears tap history and releases drag ownership before another input takes over. */
+  interruptOneFingerPress(): boolean {
+    const wasZooming = this.#oneFingerZoomActive;
+    this.#oneFingerPress = null;
+    this.#lastTap = null;
+    this.#oneFingerZoomActive = false;
+    return wasZooming;
   }
 
   #webKitCenter(
@@ -513,7 +646,7 @@ export class ZoomGestureController {
     }
   }
 
-  /** Coalesces high-frequency native pinch samples to one update per frame. */
+  /** Coalesces high-frequency touch zoom samples to one update per frame. */
   schedule(scale: number, center: { x: number; y: number }, host: ZoomGestureHost): void {
     this.#cancelSteppedWheelAnimation();
     this.#pendingTransient = { scale, center };
@@ -536,7 +669,7 @@ export class ZoomGestureController {
     this.#cancelSteppedWheelAnimation();
   }
 
-  /** Applies the latest coalesced pinch sample before the gesture commits. */
+  /** Applies the latest coalesced touch zoom sample before the gesture commits. */
   flush(host: ZoomGestureHost): void {
     if (this.#transientRaf != null) {
       this.#platform.cancelAnimationFrame(this.#transientRaf);
@@ -583,6 +716,7 @@ export class ZoomGestureController {
   finishSession(host: ZoomGestureHost): void {
     host.hideZoomLimitHint();
     this.clearTouchScrollLock();
+    this.interruptOneFingerPress();
 
     this.#sessionActive = false;
     this.#centerClient = null;
@@ -593,13 +727,13 @@ export class ZoomGestureController {
     this.#clearSessionGeometryAndStyles(host.getContentEl());
   }
 
-  /** Snapshot the native scroll position at the start of a touch pinch. */
+  /** Snapshot the native scroll position at the start of a touch zoom. */
   lockTouchScroll(host: Pick<ZoomGestureHost, "getScrollPosition">): void {
     const pos = host.getScrollPosition();
     this.#touchScrollLock = { top: pos.top, left: pos.left };
   }
 
-  /** Keep the native scroll position fixed while touch-pinch zoom is active. */
+  /** Keep the native scroll position fixed while touch zoom is active. */
   syncTouchScrollLock(
     host: Pick<ZoomGestureHost, "getScrollPosition" | "setScrollPosition">,
   ): boolean {
@@ -621,7 +755,7 @@ export class ZoomGestureController {
     return changed;
   }
 
-  /** Clear the touch-pinch scroll lock once the gesture is done. */
+  /** Clear the touch zoom scroll lock once the gesture is done. */
   clearTouchScrollLock(): void {
     this.#touchScrollLock = null;
   }
@@ -630,10 +764,11 @@ export class ZoomGestureController {
    * Aborts a transient session without committing old-document zoom. Pending RAF
    * work is cancelled before styles and state are cleared. Idempotent and safe
    * during close, replacement, destruction, or gesture interruption.
+   * During an in-document one-finger interruption, keep live contacts for pinch.
    */
-  reset(host: ZoomGestureHost): void {
+  reset(host: ZoomGestureHost, keepTouchPointers = false): void {
     this.#cancelInputCallbacks();
-    this.#clearInputState();
+    this.#clearInputState(keepTouchPointers);
     this.cancelPending();
     const contentEl = host.getContentEl();
     if (contentEl) {
@@ -670,13 +805,14 @@ export class ZoomGestureController {
     this.#wheelStarted = false;
   }
 
-  #clearInputState(): void {
+  #clearInputState(keepTouchPointers = false): void {
     this.#webKitGestureActive = false;
     this.#webKitStartScale = 1;
     this.#lastWebKitCenter = null;
-    this.#touchPointers.clear();
+    if (!keepTouchPointers) this.#touchPointers.clear();
     this.#pinchStartDistance = 0;
     this.#pointerPinchActive = false;
+    this.interruptOneFingerPress();
   }
 
   #clearSessionGeometryAndStyles(contentEl: HTMLElement | null): void {

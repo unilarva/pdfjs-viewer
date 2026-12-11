@@ -4,6 +4,9 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
 
 ## Unreleased
 
+- Added one-finger touch zoom: double-tap, hold the second tap, and drag up to zoom out or down
+  to zoom in. Enabled by default; opt out with `behavior.oneFingerZoom: false`.
+
 ## 0.10.0
 
 - Support exact PDF.js 6.5.438 alongside 6.4.299 with matching standard or legacy

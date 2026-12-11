@@ -125,7 +125,7 @@ All other source modules are private implementation details for package maintain
 | `text-matching.ts`                     | Shared Unicode-aware matching policy.                                                                                                                                                   |
 | `lifecycle-scope.ts`                   | Viewer/document callback, timer, frame, listener, and cleanup lifetime.                                                                                                                 |
 | `pointer-scroll.ts`                    | Mouse-drag, fling, and middle-mouse gesture state.                                                                                                                                      |
-| `zoom-gesture.ts`                      | Complete transient zoom input-session owner: wheel/WebKit/pointer pinch state, RAF/timer coalescing, anchors, transforms, touch lock, and semantic commit requests.                     |
+| `zoom-gesture.ts`                      | Complete transient zoom input-session owner: wheel, pinch, and one-finger drag state, RAF/timer coalescing, anchors, transforms, touch lock, and semantic commit requests.              |
 | `document-progress-feedback.ts`        | Optional native document-progress DOM and transition timer state.                                                                                                                       |
 | `viewer-options.ts`                    | Constructor option validation and immutable normalization.                                                                                                                              |
 | `viewer-ui-discovery.ts`               | Direct-binding and stable-selector resolution into one DOM contract.                                                                                                                    |
@@ -393,7 +393,7 @@ The current owners are:
   navigation, logical-direction touch-swipe dismissal, dynamically discovered close controls,
   listeners, and selection-retention tokens. It
   emits semantic open/close effects; feature preparation and view content stay outside.
-- `PointerScrollController` and `ZoomGestureController`: bounded gesture state machines. `ZoomGestureController` owns transient wheel, WebKit gesture, and touch-pointer pinch session state (including input RAFs and timers), while the facade admits DOM events, coordinates selection/pinch CSS, and performs the sole canonical `DocumentView` commit.
+- `PointerScrollController` and `ZoomGestureController`: bounded gesture state machines. `ZoomGestureController` owns transient wheel, pinch, and one-finger touch zoom session state (including input RAFs and timers), while the facade admits DOM events, coordinates selection/touch zoom CSS, and performs the sole canonical `DocumentView` commit.
   The facade owns listener lifecycle, native-input arbitration, and cross-feature commit
   sequencing. In text-selection mode, the facade asks `DocumentTextPresentation` whether the
   primary-mouse target is mapped selectable text; mapped text retains native selection, while
@@ -401,6 +401,11 @@ The current owners are:
   events take exclusive ownership when Safari also emits a
   Pointer Events stream for the same pinch; document-level terminal listeners guarantee
   that either stream releases its transient session when event targeting changes.
+  One-finger zoom shares the pinch Pointer Events lifecycle, from qualifying the taps through
+  release, even if the original target is detached. Cancelable `touchmove` events let a
+  qualifying drag take over from native scrolling. The gesture keeps a
+  fixed anchor at the second tap and settles before another touch can start a pinch. Canceling
+  only the preview preserves live pointers, while hiding the page discards the interrupted drag.
   Presentation bypasses continuous pointer-scroll ownership: `PresentationInputController`
   accumulates vertically dominant wheel deltas with one-step cooldown and recognizes one bounded
   vertical pointer fling, then routes both through the facade's same immediate discrete-page command

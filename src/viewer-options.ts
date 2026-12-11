@@ -63,6 +63,7 @@ export type NormalizedViewerBehavior = {
   longPressMs: number;
   sidebarMode: PdfjsViewerSidebarMode;
   zoomGestures: boolean;
+  oneFingerZoom: boolean;
   searchQueryOptions: NormalizedTextQueryOptions;
   outlineFilterOptions: NormalizedTextQueryOptions;
   destinationMatchTolerance: number;
@@ -821,6 +822,7 @@ export function normalizeViewerOptions(
       "longPressMs",
       "sidebarMode",
       "zoomGestures",
+      "oneFingerZoom",
       "searchQueryOptions",
       "outlineFilterOptions",
       "destinationMatchTolerance",
@@ -860,6 +862,7 @@ export function normalizeViewerOptions(
       "PdfjsViewer: behavior.initialSidebarView must be auto, outline, thumbnails, attachments, or layers",
     );
   requireOptionalBoolean(sourceBehavior.zoomGestures, "behavior.zoomGestures");
+  requireOptionalBoolean(sourceBehavior.oneFingerZoom, "behavior.oneFingerZoom");
   requireOptionalBoolean(
     sourceBehavior.reduceRenderingWhenDocumentHidden,
     "behavior.reduceRenderingWhenDocumentHidden",
@@ -1113,6 +1116,7 @@ export function normalizeViewerOptions(
       sidebarMode,
       initialSidebarView,
       zoomGestures: sourceBehavior.zoomGestures ?? true,
+      oneFingerZoom: sourceBehavior.oneFingerZoom ?? true,
       searchQueryOptions,
       outlineFilterOptions,
       destinationMatchTolerance,

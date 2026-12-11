@@ -328,7 +328,7 @@ bare class tokens through `PDFJS_VIEWER_STATE_CLASSES`:
 | `attachmentsPreparing` (`.pdf-attachments--preparing`)        | Embedded-file metadata is being prepared                                  |
 | `searchHighlight` (`.pdf-search-highlight`)                   | A generated document-search highlight                                     |
 | `searchHighlightCurrent` (`.pdf-search-highlight-current`)    | The active document-search highlight                                      |
-| `pinchActive` (`.pdf-pinch-active`)                           | Touch pinch currently owns transient zoom on the bound document container |
+| `pinchActive` (`.pdf-pinch-active`)                           | A pinch or one-finger drag owns transient zoom in the bound PDF viewport. |
 | `thumbnailCurrent` (`.pdf-thumbnail-current`)                 | A thumbnail belongs to the current page row                               |
 | `thumbnailError` (`.pdf-thumbnail-error`)                     | Thumbnail rendering exhausted its bounded retry                           |
 

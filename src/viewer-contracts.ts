@@ -256,7 +256,7 @@ export const PDFJS_VIEWER_STATE_CLASSES = {
   searchHighlight: "pdf-search-highlight",
   /** Current search-result highlight. */
   searchHighlightCurrent: "pdf-search-highlight-current",
-  /** Active pinch-zoom state. */
+  /** Active touch zoom (pinch or one-finger drag) state. */
   pinchActive: "pdf-pinch-active",
   /** Current thumbnail state. */
   thumbnailCurrent: "pdf-thumbnail-current",
@@ -1213,6 +1213,8 @@ export interface PdfjsViewerBehaviorOptions {
   initialSidebarView?: PdfjsViewerInitialSidebarView;
   /** Enable Ctrl/Cmd-wheel and touch/pinch viewer zoom. Defaults to `true`. */
   zoomGestures?: boolean;
+  /** Enable one-finger double-tap-and-drag zoom when `zoomGestures` is enabled. Defaults to `true`. */
+  oneFingerZoom?: boolean;
   /** Default matching policy for UI search and public `search()` calls. */
   searchQueryOptions?: Partial<PdfjsViewerTextQueryOptions>;
   /** Default matching policy for UI outline filtering and queried `getOutline()` calls. */

@@ -605,10 +605,128 @@ test("pointer pinch owns two-pointer lifecycle and requests exactly one commit",
   assert.equal(controller.pointerMove({ id: 2, x: 300, y: 100 }, host), true);
   input.stepFrame(0);
   assert.equal(controller.targetScale, 2);
-  assert.equal(controller.pointerEnd(2), true);
-  assert.equal(controller.pointerEnd(1), false, "a completed pointer session cannot commit twice");
+  assert.equal(controller.pointerEnd(2), "pinch");
+  assert.equal(controller.pointerEnd(1), null, "a completed pointer session cannot commit twice");
   controller.reset(host);
   assert.equal(controller.pinchInputActive, false);
+  assert.equal(controller.touchScrollLocked, false);
+});
+
+test("one-finger drag coalesces around the second tap and exposes a single commit", () => {
+  const input = inputPlatform();
+  const controller = new ZoomGestureController(input.platform);
+  const { host } = fakeHost();
+  const start = (center: { x: number; y: number }) => {
+    controller.start(center, host);
+    return true;
+  };
+  const firstTap = { id: 1, x: 100, y: 200, time: 0 };
+  const secondTap = { id: 2, x: 104, y: 204, time: 140 };
+  controller.pointerDown(firstTap, host, start);
+  controller.confirmOneFingerPress();
+  assert.equal(controller.pointerEnd(1, { ...firstTap, time: 80 }), null);
+  controller.pointerDown(secondTap, host, start);
+  controller.confirmOneFingerPress();
+  assert.equal(controller.moveOneFingerPress({ ...secondTap, y: 206 }, host, start), false);
+  assert.equal(controller.touchScrollLocked, false);
+  assert.equal(
+    controller.moveOneFingerPress({ ...secondTap, y: 332, time: 260 }, host, start),
+    true,
+  );
+  assert.equal(controller.touchZoomInputActive, true);
+  assert.equal(controller.touchScrollLocked, true);
+  input.stepFrame(0);
+  assert.equal(controller.targetScale, 2);
+  const last = { ...secondTap, y: 76, time: 280 };
+  assert.equal(controller.moveOneFingerPress(last, host, start), true);
+  assert.equal(controller.pointerEnd(2, last), "drag");
+  assert.equal(controller.pointerEnd(2, last), null);
+  const commit = controller.computeCommit(host);
+  assert.equal(commit.toScale, 0.5);
+  assert.deepEqual(commit.centerClient, { x: 104, y: 204 });
+  controller.finishSession(host);
+  assert.equal(controller.touchScrollLocked, false);
+  assert.equal(input.pendingFrames(), 0);
+});
+
+test("one-finger recognition ignores scrolling, late taps, horizontal drags and cancellations", () => {
+  const input = inputPlatform();
+  const controller = new ZoomGestureController(input.platform);
+  const { host } = fakeHost();
+  const firstTap = { id: 1, x: 100, y: 200, time: 0 };
+  const secondTap = { ...firstTap, id: 2, time: 120 };
+  const neverStart = () => assert.fail("native scrolling or tapping must stay available");
+  controller.pointerDown(firstTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  assert.equal(controller.moveOneFingerPress({ ...firstTap, y: 250 }, host, neverStart), false);
+  controller.pointerEnd(1, firstTap);
+  controller.pointerDown(secondTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  assert.equal(controller.moveOneFingerPress({ ...secondTap, y: 250 }, host, neverStart), false);
+
+  for (const [tap, move] of [
+    [
+      { ...secondTap, time: 500 },
+      { y: 250, time: 620 },
+    ],
+    [
+      { ...secondTap, x: 150 },
+      { y: 250, time: 240 },
+    ],
+    [secondTap, { x: 150, y: 220, time: 240 }],
+    [secondTap, { y: 250, time: 600 }],
+  ] as const) {
+    controller.reset(host);
+    controller.pointerDown(firstTap, host, neverStart);
+    controller.confirmOneFingerPress();
+    controller.pointerEnd(1, { ...firstTap, time: 50 });
+    controller.pointerDown(tap, host, neverStart);
+    controller.confirmOneFingerPress();
+    assert.equal(controller.moveOneFingerPress({ ...tap, ...move }, host, neverStart), false);
+  }
+
+  controller.reset(host);
+  controller.pointerDown(firstTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  controller.pointerEnd(1);
+  controller.pointerDown(secondTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  assert.equal(
+    controller.moveOneFingerPress({ ...secondTap, y: 250, time: 240 }, host, neverStart),
+    false,
+  );
+
+  controller.reset(host);
+  controller.pointerDown(firstTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  controller.pointerEnd(1, { ...firstTap, time: 50 });
+  controller.pointerDown(secondTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  for (const time of [160, 240]) {
+    assert.equal(
+      controller.moveOneFingerPress({ ...secondTap, y: 250, time }, host, neverStart),
+      false,
+    );
+  }
+  assert.equal(controller.touchZoomInputActive, false);
+});
+
+test("early touch pointer movement disarms zoom even if touchmove arrives after the hold", () => {
+  const controller = new ZoomGestureController(inputPlatform().platform);
+  const { host } = fakeHost();
+  const neverStart = () => assert.fail("the early swipe must not start zoom");
+  const firstTap = { id: 1, x: 100, y: 200, time: 0 };
+  const secondTap = { ...firstTap, id: 2, time: 120 };
+  controller.pointerDown(firstTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  controller.pointerEnd(1, { ...firstTap, time: 50 });
+  controller.pointerDown(secondTap, host, neverStart);
+  controller.confirmOneFingerPress();
+  controller.pointerMove({ ...secondTap, y: 212, time: 152 }, host);
+  assert.equal(
+    controller.moveOneFingerPress({ ...secondTap, y: 232, time: 326 }, host, neverStart),
+    false,
+  );
   assert.equal(controller.touchScrollLocked, false);
 });
 

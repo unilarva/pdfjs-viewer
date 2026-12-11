@@ -669,6 +669,7 @@ export class PdfjsViewer {
   #fontRendering: "native" | "geometric" = "native";
   #scrollRequestGeneration = 0;
   #scrollPendingDuringTouchZoom = false;
+  #oneFingerZoomViewport: { width: number; height: number } | null = null;
   #lastObservedScrollTop: number | null = null;
   #scrollMotionIdleTimer: number | null = null;
   #pendingPreparationEvents: Array<{
@@ -1713,6 +1714,7 @@ export class PdfjsViewer {
       return;
     }
     if (!next) {
+      if (this.#behavior.oneFingerZoom) this.#discardTouchZoomInput();
       this.#cancelPresentationMode(true);
       void this.#viewerFullscreen.exit();
       this.#printActionFeedback?.remove();
@@ -3348,7 +3350,7 @@ export class PdfjsViewer {
       this.#setModeClass(PDFJS_VIEWER_STATE_CLASSES.presentationMode, true);
       this.#documentView.setPresentationViewport(true);
       this.#docContainerEl.style.touchAction = "none";
-      this.#abortTransientZoomForLayoutChange();
+      this.#abortTransientZoom();
       this.#pointerScroll.reset(this.#pointerScrollHost());
       this.#presentationInput.showControls(true);
       this.#syncModeControls();
@@ -3904,7 +3906,7 @@ export class PdfjsViewer {
     if (!this.#isCurrentDocument(pdf, generation) || operation !== this.#viewOperationGeneration)
       return;
     this.#recordPreparedPageGeometry(prepared);
-    this.#abortTransientZoomForLayoutChange();
+    this.#abortTransientZoom();
     const result = this.#documentView.commitView({ ...input, keepPage });
     this.#applyViewResult(result);
     this.#handleRotationChange(result);
@@ -4206,6 +4208,7 @@ export class PdfjsViewer {
   #setTextSelectionMode(active: boolean, emit: boolean): void {
     if (this.#textSelectionMode === active) return;
     this.#textSelectionMode = active;
+    if (active) this.#cancelOneFingerZoom();
     this.#documentTextPresentation?.setMode(active);
     this.#syncTextSelectionControl();
     if (this.#pdf && this.#documentView.hasRows) this.#reconcileRendering();
@@ -4227,6 +4230,7 @@ export class PdfjsViewer {
     this.#assertReadyDocument("zoomTo");
     if (!Number.isFinite(scale)) throw new RangeError("PdfjsViewer: scale must be finite");
     if (this.#presentationMode) return;
+    this.#cancelOneFingerZoom();
     this.#invalidatePendingViewOperations();
     const result = this.#documentView.setExplicitScale(scale);
     if (result.kind === "unchanged") return;
@@ -4255,6 +4259,7 @@ export class PdfjsViewer {
       throw new TypeError("PdfjsViewer: zoom anchor must have finite x and y coordinates");
     }
     if (this.#presentationMode) return;
+    this.#cancelOneFingerZoom();
     this.#invalidatePendingViewOperations();
     const result = this.#documentView.setExplicitScale(this.#documentView.scale * factor, anchor);
     if (result.kind === "unchanged") return;
@@ -5552,15 +5557,40 @@ export class PdfjsViewer {
     return this.#zoomGesture.active;
   }
 
-  /** Cancels cached transient geometry before resize or row-topology mutation. */
-  #abortTransientZoomForLayoutChange(): void {
+  /** Cancels transient zoom and restores canonical geometry without committing. */
+  #abortTransientZoom(keepTouchPointers = this.#zoomGesture.oneFingerZoomActive): void {
+    this.#zoomGesture.interruptOneFingerPress();
     if (!this.#zoomGesture.active) return;
+    this.#oneFingerZoomViewport = null;
     this.#zoomSliderDragActive = false;
     this.#docContainerEl.classList.remove(PDFJS_VIEWER_STATE_CLASSES.pinchActive);
-    this.#zoomGesture.reset(this.#zoomGestureHost);
+    this.#zoomGesture.reset(this.#zoomGestureHost, keepTouchPointers);
     this.#rasterWorkCoordinator.setTransient(false);
     this.#documentTextPresentation.resumeAfterZoom(this.#documentView.scale);
     this.#documentView.updateHorizontalScrollLock(false);
+    if (this.#scrollPendingDuringTouchZoom) this.#scheduleScrollDerivedState();
+  }
+
+  /** Invalidates one-finger input without interrupting an unrelated zoom source. */
+  #cancelOneFingerZoom(): void {
+    // Canceling the preview does not usually mean the finger lifted; it can still start a pinch.
+    if (this.#zoomGesture.oneFingerZoomActive) this.#abortTransientZoom(true);
+    else this.#zoomGesture.interruptOneFingerPress();
+  }
+
+  /** Retires touch ownership on context loss, without aborting wheel or slider zoom. */
+  #discardTouchZoomInput(): void {
+    if (this.#zoomGesture.touchZoomInputActive) this.#abortTransientZoom(false);
+    this.#zoomGesture.discardTouchContacts();
+  }
+
+  /** Checks the border box, which stays stable when the preview hides the scrollbar. */
+  #oneFingerZoomViewportChanged(): boolean {
+    if (!this.#oneFingerZoomViewport) return false;
+    const { width, height } = this.#docContainerEl.getBoundingClientRect();
+    return (
+      width !== this.#oneFingerZoomViewport.width || height !== this.#oneFingerZoomViewport.height
+    );
   }
 
   /** Update the transient CSS scale while zooming */
@@ -6257,7 +6287,7 @@ export class PdfjsViewer {
       this.#presentationResizePending = true;
       return;
     }
-    this.#abortTransientZoomForLayoutChange();
+    this.#abortTransientZoom();
     const keepPage =
       this.#pendingNavTargetPage ??
       (this.#presentationMode ? this.#presentationPageAnchor : null) ??
@@ -6290,6 +6320,7 @@ export class PdfjsViewer {
         return;
       }
       const presentationPage = this.#presentationMode ? this.#presentationPageAnchor : null;
+      if (this.#oneFingerZoomViewportChanged()) this.#cancelOneFingerZoom();
       this.#documentView.resize(presentationPage ?? undefined, {
         refit: false,
         transientZoomActive: this.#zoomGesture.active,
@@ -6435,7 +6466,7 @@ export class PdfjsViewer {
 
     // Update page number as you scroll (use first page of current row).
     this.#on(this.#docContainerEl, "scroll", () => {
-      if (this.#zoomGesture.touchScrollLocked && this.#zoomGesture.pinchInputActive) {
+      if (this.#zoomGesture.touchScrollLocked && this.#zoomGesture.touchZoomInputActive) {
         this.#zoomGesture.syncTouchScrollLock(this.#zoomGestureHost);
         this.#scrollPendingDuringTouchZoom = true;
         return;
@@ -6609,11 +6640,11 @@ export class PdfjsViewer {
             // WebKit gesture events. Once the WebKit stream appears, it exclusively
             // owns the session so the two streams cannot commit or remain active
             // independently.
-            setPinchSelectionSuppressed(
+            setTouchZoomSelectionSuppressed(
               this.#zoomGesture.beginWebKitGesture(
                 { clientX: e.clientX, clientY: e.clientY, fallbackCenter: fallbackGestureCenter() },
                 this.#zoomGestureHost,
-                () => this.#abortTransientZoomForLayoutChange(),
+                () => this.#abortTransientZoom(),
                 center => this.#startTransientZoom(center),
               ),
             );
@@ -6649,7 +6680,7 @@ export class PdfjsViewer {
         const endGesture = (e: Event & { preventDefault?: () => void }) => {
           if (!this.#zoomGesture.endWebKitGesture()) return;
           e.preventDefault?.();
-          setPinchSelectionSuppressed(false);
+          setTouchZoomSelectionSuppressed(false);
           if (this.#canInteractWithDocument()) {
             this.#suppressClickUntil = this.#ownerWindow.Date.now() + 350;
             this.#commitTransientZoom();
@@ -6666,7 +6697,7 @@ export class PdfjsViewer {
       // Normal single-finger scrolling stays native. During a multi-touch pinch,
       // browser pinch-zoom is disabled and native scroll is temporarily locked so
       // the custom transient zoom transform remains stable.
-      const setPinchSelectionSuppressed = (suppressed: boolean): void => {
+      const setTouchZoomSelectionSuppressed = (suppressed: boolean): void => {
         if (suppressed) {
           this.#docContainerEl.classList.add(PDFJS_VIEWER_STATE_CLASSES.pinchActive);
         } else {
@@ -6674,33 +6705,80 @@ export class PdfjsViewer {
         }
       };
 
+      const canUseOneFingerZoom = () =>
+        this.#hostActive &&
+        !this.#presentationMode &&
+        !this.#textSelectionMode &&
+        this.#canInteractWithDocument();
+
+      /** Respects controls inside the viewport, including shadow DOM overlays. */
+      const onInteractiveContent = (e: PointerEvent): boolean => {
+        for (const target of e.composedPath()) {
+          if (target === this.#docContainerEl) break;
+          if (
+            target instanceof this.#ownerWindow.Element &&
+            target.matches(
+              'a, button, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], .pdf-page-overlay',
+            )
+          )
+            return true;
+        }
+        return false;
+      };
+
+      const finishOneFingerZoom = (cancelled: boolean): void => {
+        const shouldAbort =
+          cancelled || !canUseOneFingerZoom() || this.#oneFingerZoomViewportChanged();
+        this.#oneFingerZoomViewport = null;
+        setTouchZoomSelectionSuppressed(false);
+        if (shouldAbort) this.#abortTransientZoom(true);
+        else this.#commitTransientZoom();
+      };
+
       const onPointerDown = (e: PointerEvent) => {
         if (e.pointerType !== "touch") return;
         if (this.#presentationMode) return;
         if (!this.#canInteractWithDocument()) return;
+        // Settle the one-finger scale before measuring a new two-pointer pinch.
+        if (this.#zoomGesture.oneFingerZoomActive && this.#zoomGesture.interruptOneFingerPress())
+          finishOneFingerZoom(false);
+        const tapEligible =
+          this.#behavior.oneFingerZoom &&
+          canUseOneFingerZoom() &&
+          !e.defaultPrevented &&
+          !onInteractiveContent(e);
         if (
           this.#zoomGesture.pointerDown(
-            { id: e.pointerId, x: e.clientX, y: e.clientY },
+            {
+              id: e.pointerId,
+              x: e.clientX,
+              y: e.clientY,
+              time: tapEligible ? e.timeStamp : undefined,
+            },
             this.#zoomGestureHost,
             center => this.#startTransientZoom(center),
           )
         )
-          setPinchSelectionSuppressed(true);
+          setTouchZoomSelectionSuppressed(true);
       };
 
       const onPointerMove = (e: PointerEvent) => {
         if (e.pointerType !== "touch") return;
         if (!this.#canInteractWithDocument()) return;
         this.#zoomGesture.pointerMove(
-          { id: e.pointerId, x: e.clientX, y: e.clientY },
+          { id: e.pointerId, x: e.clientX, y: e.clientY, time: e.timeStamp },
           this.#zoomGestureHost,
         );
       };
 
       const onPointerUpOrCancel = (e: PointerEvent) => {
         if (e.pointerType !== "touch") return;
-        if (this.#zoomGesture.pointerEnd(e.pointerId)) {
-          setPinchSelectionSuppressed(false);
+        const release =
+          e.type === "pointerup" ? { x: e.clientX, y: e.clientY, time: e.timeStamp } : undefined;
+        const ended = this.#zoomGesture.pointerEnd(e.pointerId, release);
+        if (ended === "drag") finishOneFingerZoom(!release);
+        if (ended === "pinch") {
+          setTouchZoomSelectionSuppressed(false);
           if (this.#canInteractWithDocument()) {
             this.#suppressClickUntil = this.#ownerWindow.Date.now() + 350;
             this.#commitTransientZoom();
@@ -6711,22 +6789,70 @@ export class PdfjsViewer {
       };
 
       this.#on(this.#docContainerEl, "selectstart", (event: Event) => {
-        if (this.#zoomGesture.pinchInputActive) event.preventDefault();
+        if (this.#zoomGesture.touchZoomInputActive) event.preventDefault();
       });
 
       this.#on(this.#docContainerEl, "pointerdown", onPointerDown, { passive: true });
       this.#on(this.#docContainerEl, "pointermove", onPointerMove, { passive: true });
-      this.#on(this.#ownerDocument, "pointerup", onPointerUpOrCancel, { passive: true });
-      this.#on(this.#ownerDocument, "pointercancel", onPointerUpOrCancel, { passive: true });
+      this.#on(this.#ownerDocument, "pointerup", onPointerUpOrCancel, {
+        capture: true,
+        passive: true,
+      });
+      this.#on(this.#ownerDocument, "pointercancel", onPointerUpOrCancel, {
+        capture: true,
+        passive: true,
+      });
+
+      if (this.#behavior.oneFingerZoom) {
+        this.#on(
+          this.#docContainerEl,
+          "touchstart",
+          (e: TouchEvent) => {
+            if (e.touches.length === 1 && !e.defaultPrevented)
+              this.#zoomGesture.confirmOneFingerPress();
+          },
+          { passive: true },
+        );
+        // A tab switch can interrupt the touch stream without a terminal event.
+        this.#on(this.#ownerDocument, "visibilitychange", () => {
+          if (this.#ownerDocument.visibilityState !== "visible") this.#discardTouchZoomInput();
+        });
+        this.#on(
+          this.#ownerDocument,
+          "touchstart",
+          (e: TouchEvent) => {
+            // A second finger can land outside the viewport; it still ends this gesture.
+            if (e.touches.length > 1 && this.#zoomGesture.interruptOneFingerPress())
+              finishOneFingerZoom(false);
+          },
+          { capture: true, passive: true },
+        );
+      }
+
       this.#on(
         this.#docContainerEl,
         "touchmove",
         (e: TouchEvent) => {
-          if (
-            this.#zoomGesture.webKitGestureActive ||
-            (e.touches?.length ?? 0) >= 2 ||
-            this.#zoomGesture.pinchInputActive
-          ) {
+          // Pointer Events alone cannot prevent native panning once the browser owns it.
+          if (this.#behavior.oneFingerZoom && e.touches?.length === 1) {
+            if (!e.cancelable || e.defaultPrevented || !canUseOneFingerZoom()) {
+              this.#cancelOneFingerZoom();
+            } else if (
+              this.#zoomGesture.moveOneFingerPress(
+                { x: e.touches[0].clientX, y: e.touches[0].clientY, time: e.timeStamp },
+                this.#zoomGestureHost,
+                center => {
+                  if (!this.#startTransientZoom(center)) return false;
+                  const { width, height } = this.#docContainerEl.getBoundingClientRect();
+                  this.#oneFingerZoomViewport = { width, height };
+                  return true;
+                },
+              )
+            ) {
+              setTouchZoomSelectionSuppressed(true);
+            }
+          }
+          if ((e.touches?.length ?? 0) >= 2 || this.#zoomGesture.touchZoomInputActive) {
             e.preventDefault();
             this.#zoomGesture.syncTouchScrollLock(this.#zoomGestureHost);
           }
@@ -7084,6 +7210,7 @@ export class PdfjsViewer {
   /** Applies fit-to-viewport zoom while preserving the centered page. */
   #applyFitZoom(): void {
     if (!this.#canInteractWithDocument()) return;
+    this.#cancelOneFingerZoom();
     this.#applyViewResult(this.#documentView.applyFit());
     this.#updateFitUI();
   }
@@ -7091,6 +7218,7 @@ export class PdfjsViewer {
   /** Applies a bounded explicit scale while preserving a client-coordinate anchor. */
   #zoomToWithAnchor(scale: number, anchorClient: { x: number; y: number }): void {
     if (!this.#canInteractWithDocument()) return;
+    this.#cancelOneFingerZoom();
     this.#invalidatePendingViewOperations();
     this.#applyViewResult(this.#documentView.setExplicitScale(scale, anchorClient));
     this.#updateFitUI();
@@ -7178,6 +7306,7 @@ export class PdfjsViewer {
       // Don't let the click bubble up to any dropdown auto-close logic.
       e.stopPropagation();
       if (!this.#canInteractWithDocument()) return;
+      this.#cancelOneFingerZoom();
       this.#zoomSliderDragActive = true;
       const anchor = this.#viewportCenterClient();
       this.#startTransientZoom(anchor);
@@ -7569,6 +7698,7 @@ export class PdfjsViewer {
    * @param trackMotion - Whether an instant jump should influence render direction.
    */
   #scrollToRow(index: number, smooth = true, trackMotion = true): void {
+    this.#cancelOneFingerZoom();
     this.#documentView.clearNavigationPoint();
     this.#scrollRequestGeneration++;
     index = this.#clamp(index, 0, this.#documentView.rows.length - 1);
@@ -7656,7 +7786,7 @@ export class PdfjsViewer {
     if (this.#scrollRaf != null) return;
     this.#scrollRaf = this.#documentLifetime.requestAnimationFrame(() => {
       this.#scrollRaf = null;
-      if (this.#zoomGesture.touchScrollLocked && this.#zoomGesture.pinchInputActive) {
+      if (this.#zoomGesture.touchScrollLocked && this.#zoomGesture.touchZoomInputActive) {
         this.#zoomGesture.syncTouchScrollLock(this.#zoomGestureHost);
         this.#scrollPendingDuringTouchZoom = true;
         return;
@@ -7777,6 +7907,7 @@ export class PdfjsViewer {
         ? this.#documentNavigationHistory.takeBack(current)
         : this.#documentNavigationHistory.takeForward(current);
     if (!transition) return false;
+    this.#cancelOneFingerZoom();
     this.#cancelSmoothNavigation();
     if (!this.#documentView.restoreDocumentLocation(transition.target)) return false;
     if (!transition.commit()) return false;
@@ -8062,6 +8193,7 @@ export class PdfjsViewer {
 
   /** Executes model-selected movement and reports whether spot positioning succeeded. */
   #executeNavigationIntent(intent: DocumentNavigationIntent): boolean {
+    this.#cancelOneFingerZoom();
     if (this.#presentationMode) {
       this.#scrollToPage(intent.page, false, false);
       return false;

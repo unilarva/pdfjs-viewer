@@ -1749,6 +1749,406 @@ test("zoom-limit hint appears immediately, stays held, and follows the CSS trans
   expect(after).toEqual(before);
 });
 
+test("one-finger touch zoom preserves native scrolling and commits on release @mobile", async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== "mobile-chromium", "Uses Chromium's trusted touch input");
+  const viewport = page.locator("#primary .pdf-container");
+  const box = (await viewport.boundingBox())!;
+  const x = Math.round(box.x + box.width / 2);
+  const y = Math.round(box.y + box.height / 2);
+  const session = await page.context().newCDPSession(page);
+  const start = () =>
+    session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x, y, id: 1 }],
+    });
+  const move = (offset: number) =>
+    session.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x, y: y + offset, id: 1 }],
+    });
+  const end = (cancel = false) =>
+    session.send("Input.dispatchTouchEvent", {
+      type: cancel ? "touchCancel" : "touchEnd",
+      touchPoints: [],
+    });
+  const readScale = () => page.evaluate(() => window.fixture.primary.state.scale);
+  const readScroll = () => viewport.evaluate(el => el.scrollTop);
+  const before = await readScale();
+
+  // A tap followed immediately by a swipe is still native scrolling.
+  await start();
+  await end();
+  await start();
+  await move(-30);
+  await move(-100);
+  await end();
+  await expect.poll(readScroll).toBeGreaterThan(0);
+  expect(await readScale()).toBe(before);
+
+  const drag = async (offset: number) => {
+    await start();
+    await end();
+    await start();
+    await page.waitForTimeout(125); // Hold the second contact before moving it.
+    await move(Math.sign(offset) * 4);
+    await move(Math.sign(offset) * 24);
+    await move(offset);
+    await expect(viewport).toHaveClass(/pdf-pinch-active/);
+  };
+
+  // Cancel any scroll momentum before testing the zoom preview and commit.
+  await start();
+  await end(true);
+  await drag(128);
+  expect(await readScale()).toBe(before);
+  await end();
+  await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+  await expect.poll(readScale).toBeCloseTo(before * 2, 5);
+
+  await drag(-128);
+  await end(true);
+  await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+  expect(await readScale()).toBeCloseTo(before * 2, 5);
+
+  await drag(-128);
+  await end();
+  await expect.poll(readScale).toBeCloseTo(before, 5);
+
+  const firstFinger = { x, y: y + 128, id: 1 };
+  const secondFinger = { x: x + 48, y: y + 128, id: 2 };
+  const pinch = async (base: number) => {
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [firstFinger, secondFinger],
+    });
+    await expect.poll(readScale).toBeCloseTo(base, 5);
+    await expect(viewport).toHaveClass(/pdf-pinch-active/);
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [firstFinger, { ...secondFinger, x: x + 96 }],
+    });
+    await end();
+    await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+    await expect.poll(readScale).toBeCloseTo(base * 2, 5);
+  };
+
+  await drag(128);
+  await pinch(before * 2);
+
+  await drag(128);
+  await page.evaluate(scale => window.fixture.primary.zoomTo(scale), before);
+  await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+  await pinch(before);
+
+  // Touch Events retain their original target if the renderer replaces it during the drag.
+  await viewport.evaluate(
+    (el, point) => {
+      const target = document.createElement("div");
+      target.id = "detachable-touch-target";
+      target.style.cssText = `position: fixed; left: ${point.x - 10}px; top: ${point.y - 10}px; width: 20px; height: 20px; z-index: 1000`;
+      el.append(target);
+      if (document.elementFromPoint(point.x, point.y) !== target)
+        throw new Error("Detachable target must receive touch input");
+    },
+    { x, y },
+  );
+  await start();
+  await end();
+  // Stop pointerdown on the second contact, while its Touch Events still reach the viewer.
+  await page.locator("#detachable-touch-target").evaluate(el => {
+    el.addEventListener("pointerdown", e => e.stopPropagation(), { once: true });
+  });
+  await start();
+  await page.waitForTimeout(125);
+  await move(24);
+  await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+  await end(true); // Do not carry native scroll momentum into the next gesture.
+  expect(await readScale()).toBeCloseTo(before * 2, 5);
+  await drag(128);
+  await page.locator("#detachable-touch-target").evaluate(el => el.remove());
+  await end();
+  await expect(viewport).not.toHaveClass(/pdf-pinch-active/);
+  await expect(viewport.locator(".pdf-content")).toHaveCSS("transform", "none");
+  await expect.poll(readScale).toBeCloseTo(before * 4, 5);
+});
+
+test("one-finger touch zoom opt-out leaves pinch available @mobile", async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const rootEl = document.createElement("div");
+    rootEl.style.cssText = "position: fixed; inset: 0";
+    document.body.append(rootEl);
+
+    async function probe(behavior: { zoomGestures?: boolean; oneFingerZoom?: boolean }) {
+      const viewer = window.fixture.pageSources.createViewer({ rootEl, ui: "default", behavior });
+      try {
+        await viewer.load("/fixture.pdf");
+        const viewport = rootEl.querySelector(".pdf-container")!;
+        let time = 0;
+        const touch = (type: string, y: number) => {
+          const event =
+            type === "touchmove"
+              ? new Event(type, { bubbles: true, cancelable: true })
+              : new PointerEvent(type === "touchstart" ? "pointerdown" : "pointerup", {
+                  bubbles: true,
+                  pointerType: "touch",
+                  pointerId: 1,
+                  clientX: 100,
+                  clientY: y,
+                });
+          Object.defineProperty(event, "timeStamp", {
+            value: (time += type === "touchmove" ? 125 : 10),
+          });
+          if (type === "touchmove")
+            Object.defineProperty(event, "touches", { value: [{ clientX: 100, clientY: y }] });
+          const claimed = !viewport.dispatchEvent(event);
+          if (type === "touchstart")
+            viewport.dispatchEvent(
+              Object.assign(new Event("touchstart", { bubbles: true }), { touches: [{}] }),
+            );
+          return claimed;
+        };
+        touch("touchstart", 200);
+        touch("touchend", 200);
+        touch("touchstart", 200);
+        const zoomDragClaimed = touch("touchmove", 300);
+        touch("touchend", 300);
+
+        const pointer = (type: string, id: number, x: number) =>
+          viewport.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              pointerType: "touch",
+              pointerId: id,
+              clientX: x,
+              clientY: 200,
+            }),
+          );
+        pointer("pointerdown", 1, 100);
+        pointer("pointerdown", 2, 200);
+        const pinchClaimed = viewport.classList.contains("pdf-pinch-active");
+        pointer("pointerup", 2, 200);
+        pointer("pointerup", 1, 100);
+        return { zoomDragClaimed, pinchClaimed };
+      } finally {
+        viewer.destroy();
+      }
+    }
+
+    try {
+      return {
+        defaults: await probe({}),
+        optOut: await probe({ oneFingerZoom: false }),
+        masterOff: await probe({ zoomGestures: false, oneFingerZoom: true }),
+      };
+    } finally {
+      rootEl.remove();
+    }
+  });
+  expect(result).toEqual({
+    defaults: { zoomDragClaimed: true, pinchClaimed: true },
+    optOut: { zoomDragClaimed: false, pinchClaimed: true },
+    masterOff: { zoomDragClaimed: false, pinchClaimed: false },
+  });
+});
+
+test("one-finger touch zoom yields to controls, selection, and layout changes @mobile", async ({
+  page,
+}) => {
+  const result = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    const viewport = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    const content = viewport.querySelector<HTMLElement>(".pdf-content")!;
+    // A non-editable wrapper outside the viewport must not disable its gestures.
+    viewport.parentElement!.setAttribute("contenteditable", "false");
+    const active = () => viewport.classList.contains("pdf-pinch-active");
+    const before = viewer.state.scale;
+    let time = 0;
+    const touch = (target: EventTarget, type: string, y: number) => {
+      const event =
+        type === "touchmove"
+          ? new Event(type, { bubbles: true, cancelable: true, composed: true })
+          : new PointerEvent(type === "touchstart" ? "pointerdown" : "pointerup", {
+              bubbles: true,
+              composed: true,
+              pointerType: "touch",
+              pointerId: 1,
+              clientX: 100,
+              clientY: y,
+            });
+      Object.defineProperty(event, "timeStamp", {
+        value: (time += type === "touchmove" ? 125 : 10),
+      });
+      if (type === "touchmove")
+        Object.defineProperty(event, "touches", { value: [{ clientX: 100, clientY: y }] });
+      const claimed = !target.dispatchEvent(event);
+      if (type === "touchstart")
+        target.dispatchEvent(
+          Object.assign(
+            new Event("touchstart", { bubbles: true, cancelable: true, composed: true }),
+            { touches: [{}] },
+          ),
+        );
+      return claimed;
+    };
+    const begin = (target: EventTarget = content) => {
+      touch(target, "touchstart", 200);
+      touch(target, "touchend", 200);
+      touch(target, "touchstart", 200);
+      return touch(target, "touchmove", 300);
+    };
+    const overlay = document.createElement("div");
+    overlay.className = "pdf-page-overlay";
+    const host = document.createElement("div");
+    const child = document.createElement("span");
+    host.attachShadow({ mode: "open" }).append(child);
+    overlay.append(host);
+    viewport.append(overlay);
+    const overlayClaimed = begin(child);
+    touch(child, "touchend", 300);
+    overlay.remove();
+    const vetoed = [];
+    for (const method of ["preventDefault", "stopPropagation"] as const) {
+      for (const contact of [1, 2]) {
+        const veto = (event: Event) => event[method]();
+        if (contact === 1) content.addEventListener("touchstart", veto, { once: true });
+        touch(content, "touchstart", 200);
+        touch(content, "touchend", 200);
+        if (contact === 2) content.addEventListener("touchstart", veto, { once: true });
+        touch(content, "touchstart", 200);
+        vetoed.push(touch(content, "touchmove", 300));
+        touch(content, "touchend", 300);
+      }
+    }
+
+    const selectionClaimed = begin();
+    viewer.setTextSelectionMode(true);
+    touch(content, "touchend", 300);
+    const selectionCancelled = !active() && viewer.state.scale === before;
+    viewer.setTextSelectionMode(false);
+
+    const apiClaimed = begin();
+    viewer.zoomTo(1.25);
+    touch(content, "touchend", 300);
+    const apiWon = !active() && viewer.state.scale === 1.25;
+
+    const resizeClaimed = begin();
+    viewport.style.maxWidth = `${viewport.getBoundingClientRect().width - 30}px`;
+    for (let frame = 0; frame < 5 && active(); frame++)
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const resizeCancelled = !active() && !content.style.transform;
+    touch(content, "touchend", 300);
+    const resizeScalePreserved = viewer.state.scale === 1.25;
+
+    const immediateResizeClaimed = begin();
+    viewport.style.maxWidth = `${viewport.getBoundingClientRect().width - 30}px`;
+    touch(content, "touchend", 300);
+    const immediateResizeCancelled = !active() && viewer.state.scale === 1.25;
+
+    const hideClaimed = begin();
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (originalVisibility)
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      else Reflect.deleteProperty(document, "visibilityState");
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    const hideCancelled = !active() && !content.style.transform;
+    touch(content, "touchend", 300);
+    const hideScalePreserved = viewer.state.scale === 1.25;
+
+    const interruptedClaimed = begin();
+    viewer.zoomTo(1.25);
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      if (originalVisibility)
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      else Reflect.deleteProperty(document, "visibilityState");
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    const freshPointer = (type: string) =>
+      viewport.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          pointerType: "touch",
+          pointerId: 2,
+          isPrimary: true,
+          clientX: 150,
+          clientY: 200,
+        }),
+      );
+    freshPointer("pointerdown");
+    const phantomPinch = active();
+    freshPointer("pointerup");
+
+    const navigationClaimed = begin();
+    viewer.navigateToPage(3);
+    const targetScroll = viewport.scrollTop;
+    touch(content, "touchend", 300);
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const navigationSurvived =
+      !active() &&
+      viewer.state.scale === 1.25 &&
+      targetScroll > 0 &&
+      viewport.scrollTop === targetScroll;
+
+    touch(viewport, "touchstart", 200);
+    touch(viewport, "touchend", 200);
+    touch(viewport, "touchstart", 200);
+    await viewer.setPageLayout("double");
+    const layoutClaimedStalePress = touch(viewport, "touchmove", 300);
+    touch(viewport, "touchend", 300);
+    return {
+      overlayClaimed,
+      vetoed,
+      selectionClaimed,
+      selectionCancelled,
+      apiClaimed,
+      apiWon,
+      resizeClaimed,
+      resizeCancelled,
+      resizeScalePreserved,
+      immediateResizeClaimed,
+      immediateResizeCancelled,
+      hideClaimed,
+      hideCancelled,
+      hideScalePreserved,
+      interruptedClaimed,
+      phantomPinch,
+      navigationClaimed,
+      navigationSurvived,
+      layoutClaimedStalePress,
+    };
+  });
+  expect(result).toEqual({
+    overlayClaimed: false,
+    vetoed: [false, false, false, false],
+    selectionClaimed: true,
+    selectionCancelled: true,
+    apiClaimed: true,
+    apiWon: true,
+    resizeClaimed: true,
+    resizeCancelled: true,
+    resizeScalePreserved: true,
+    immediateResizeClaimed: true,
+    immediateResizeCancelled: true,
+    hideClaimed: true,
+    hideCancelled: true,
+    hideScalePreserved: true,
+    interruptedClaimed: true,
+    phantomPinch: false,
+    navigationClaimed: true,
+    navigationSurvived: true,
+    layoutClaimedStalePress: false,
+  });
+});
+
 test("active touch pinch suppresses painting without clearing unrelated selection", async ({
   page,
 }) => {
@@ -5459,9 +5859,10 @@ test("overlapping native range rectangles produce a non-overlapping selection mi
       for (let other = index + 1; other < rectangles.length; other++) {
         const a = rectangles[index];
         const b = rectangles[other];
-        expect(
-          a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
-        ).toBe(true);
+        const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        // Gecko can round the two DOMRects' shared edge in opposite directions.
+        expect(Math.min(overlapX, overlapY)).toBeLessThanOrEqual(1e-4);
       }
     }
   } finally {
@@ -6346,6 +6747,7 @@ test("invalid behavior options are rejected during construction", async ({ page 
     longPressRejected: true,
     sidebarModeRejected: true,
     zoomGesturesRejected: true,
+    oneFingerZoomRejected: true,
     documentVisibilityPolicyRejected: true,
     searchPolicyRejected: true,
     outlinePolicyRejected: true,

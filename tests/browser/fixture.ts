@@ -2637,6 +2637,7 @@ window.fixture = {
       longPressRejected: probe({ longPressMs: -1 }),
       sidebarModeRejected: probe({ sidebarMode: "invalid" as "auto" }),
       zoomGesturesRejected: probe({ zoomGestures: "yes" as never }),
+      oneFingerZoomRejected: probe({ oneFingerZoom: "yes" as never }),
       documentVisibilityPolicyRejected: probe({
         reduceRenderingWhenDocumentHidden: "yes" as never,
       }),

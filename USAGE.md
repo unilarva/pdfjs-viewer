@@ -651,6 +651,7 @@ new PdfjsViewer({
     longPressMs: 600,
     sidebarMode: "auto", // auto | overlay | persistent
     zoomGestures: true,
+    oneFingerZoom: true,
     searchQueryOptions: {
       caseSensitive: false,
       diacritics: "smart",
@@ -670,6 +671,14 @@ new PdfjsViewer({
   },
 });
 ```
+
+On touchscreens, tap twice in the same area, briefly hold the second tap, then drag
+up to zoom out or down to zoom in. The zoom anchors at the second tap and commits on release.
+The shortcut leaves ordinary scrolling and pinch zoom available and does not start on links,
+form controls, or in text-selection or presentation mode. Set `behavior.oneFingerZoom: false` to
+disable only this shortcut; `behavior.zoomGestures: false` disables all viewer zoom gestures.
+Both options default to `true`. If the browser takes over the drag, as can happen when the browser
+page itself is magnified, the shortcut yields to native scrolling.
 
 Default zoom bounds are `0.2–32` on desktop and `0.2–16` on likely-mobile devices.
 These are device-category bounds in `behavior.zoom`, not per-rendering-profile caps; changing
