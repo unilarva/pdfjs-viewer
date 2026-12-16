@@ -5281,6 +5281,21 @@ test("search UI reports zero results without retaining highlights", async ({ pag
   await expect(page.locator("#primary .pdf-search-highlight")).toHaveCount(0);
 });
 
+test("custom search buttons track result availability without a counter", async ({ page }) => {
+  const disabled = { previousDisabled: true, nextDisabled: true };
+  const enabled = { previousDisabled: false, nextDisabled: false };
+  expect(await page.evaluate(() => window.fixture.probeCounterFreeSearch())).toEqual({
+    idle: disabled,
+    preparing: disabled,
+    matching: enabled,
+    noMatches: disabled,
+    beforeClear: enabled,
+    empty: disabled,
+    beforeReplacement: enabled,
+    replaced: disabled,
+  });
+});
+
 test("search matches and highlights one logical result across PDF.js text items", async ({
   page,
 }) => {

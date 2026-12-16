@@ -179,6 +179,9 @@ declare global {
       probeAnnotationFailureTextIsolation(): Promise<Record<string, number>>;
       probeGeneratedUiComposition(): Record<string, boolean>;
       probeFeaturePreparation(): Promise<Record<string, boolean>>;
+      probeCounterFreeSearch(): Promise<
+        Record<string, { previousDisabled: boolean; nextDisabled: boolean }>
+      >;
       probeLocalization(): Promise<Record<string, boolean>>;
       probeDocumentInformation(): Promise<Record<string, boolean | number | string | null>>;
       probeDocumentInformationUiTextRefresh(): Promise<Record<string, boolean | number | string>>;
@@ -5841,6 +5844,66 @@ window.fixture = {
     host.remove();
     allOverflow.remove();
     return result;
+  },
+  async probeCounterFreeSearch() {
+    const host = document.createElement("section");
+    const input = document.createElement("input");
+    const previous = document.createElement("button");
+    const next = document.createElement("button");
+    const container = document.createElement("div");
+    container.className = "pdf-container";
+    host.append(input, previous, next, container);
+    document.body.append(host);
+    const viewer = new PdfjsViewer({
+      rootEl: host,
+      runtime,
+      ui: "custom",
+      uiBindings: { search: { input, previous, next } },
+    });
+    const buttons = () => ({ previousDisabled: previous.disabled, nextDisabled: next.disabled });
+    const query = (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      return buttons();
+    };
+
+    try {
+      if (!(await viewer.load("/fixture.pdf")).ok) throw new Error("Search fixture did not load");
+      const idle = buttons();
+      const indexed = new Promise<void>(resolve => {
+        host.addEventListener("pdf:searchindexcomplete", () => resolve(), { once: true });
+      });
+      // Start with enabled host controls so the preparing check proves they change.
+      previous.disabled = false;
+      next.disabled = false;
+      // Sample in the input event's turn, before asynchronous indexing can finish.
+      const preparing = query("Fixture");
+      if (viewer.state.searchPreparation !== "loading") {
+        throw new Error("Search fixture did not start indexing");
+      }
+      await indexed;
+      const matching = buttons();
+      const noMatches = query("no matching fixture text");
+      const beforeClear = query("Fixture");
+      const empty = query("");
+      const beforeReplacement = query("Fixture");
+      if (!(await viewer.load("/replacement-fixture.pdf")).ok) {
+        throw new Error("Replacement search fixture did not load");
+      }
+      return {
+        idle,
+        preparing,
+        matching,
+        noMatches,
+        beforeClear,
+        empty,
+        beforeReplacement,
+        replaced: buttons(),
+      };
+    } finally {
+      viewer.destroy();
+      host.remove();
+    }
   },
   async probeFeaturePreparation() {
     const waitForReady = (host: HTMLElement) =>

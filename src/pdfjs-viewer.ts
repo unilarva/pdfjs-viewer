@@ -8784,52 +8784,43 @@ export class PdfjsViewer {
   }
 
   /**
-   * Update the UI to reflect the current state of the text search.
-   *
-   * - If no query exists or it's too short, clears the results counter.
-   * - If a search was performed but no matches are found, displays "0".
-   * - Otherwise, shows the current match position and total number of matches.
-   *
-   * Also updates the navigation buttons (`Previous` / `Next`) to be disabled
-   * when there are no matches.
+   * Renders search status in the optional counter and updates result navigation
+   * even when a custom toolbar omits the counter.
    */
   #updateSearchCount(): void {
-    if (!this.#searchCountEl) return;
+    const waitingForIndex = !!this.#searchQuery && !this.#documentSearch.ready;
+    const count = this.#searchCountEl;
 
-    if (this.#searchQuery && !this.#documentSearch.ready) {
-      this.#searchCountEl.textContent =
-        this.#searchPreparationState === "loading"
-          ? this.#labels.searchPreparing
-          : this.#searchPreparationState === "error"
-            ? this.#labels.searchPreparationError
-            : "";
-      this.#searchCountEl.classList.toggle(
-        PDFJS_VIEWER_STATE_CLASSES.searchPreparing,
-        this.#searchPreparationState === "loading",
-      );
-      this.#searchPrevBtnEl?.toggleAttribute("disabled", true);
-      this.#searchNextBtnEl?.toggleAttribute("disabled", true);
-      return;
+    if (count) {
+      if (waitingForIndex) {
+        count.textContent =
+          this.#searchPreparationState === "loading"
+            ? this.#labels.searchPreparing
+            : this.#searchPreparationState === "error"
+              ? this.#labels.searchPreparationError
+              : "";
+        count.classList.toggle(
+          PDFJS_VIEWER_STATE_CLASSES.searchPreparing,
+          this.#searchPreparationState === "loading",
+        );
+      } else {
+        count.classList.remove(PDFJS_VIEWER_STATE_CLASSES.searchPreparing);
+        if (!this.#searchQuery || (this.#searchQuery.length < 2 && this.#searchPos < 0)) {
+          count.textContent = "";
+        } else if (this.#searchMatches.length === 0) {
+          count.textContent = this.#formatters.searchResultCount(0);
+        } else {
+          count.textContent = this.#formatters.searchResultPosition(
+            this.#searchPos + 1,
+            this.#searchMatches.length,
+          );
+        }
+      }
     }
 
-    this.#searchCountEl.classList.remove(PDFJS_VIEWER_STATE_CLASSES.searchPreparing);
-
-    // No query or query too short -> nothing yet
-    if (!this.#searchQuery || (this.#searchQuery.length < 2 && this.#searchPos < 0)) {
-      this.#searchCountEl.textContent = "";
-    } else if (this.#searchMatches.length === 0) {
-      // Search performed, but no matches
-      this.#searchCountEl.textContent = this.#formatters.searchResultCount(0);
-    } else {
-      // Normal case: we have matches
-      this.#searchCountEl.textContent = this.#formatters.searchResultPosition(
-        this.#searchPos + 1,
-        this.#searchMatches.length,
-      );
-    }
-
-    this.#searchPrevBtnEl?.toggleAttribute("disabled", this.#searchMatches.length === 0);
-    this.#searchNextBtnEl?.toggleAttribute("disabled", this.#searchMatches.length === 0);
+    const disableNavigation = waitingForIndex || this.#searchMatches.length === 0;
+    this.#searchPrevBtnEl?.toggleAttribute("disabled", disableNavigation);
+    this.#searchNextBtnEl?.toggleAttribute("disabled", disableNavigation);
   }
 
   /**

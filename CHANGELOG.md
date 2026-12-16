@@ -8,6 +8,8 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
   to zoom in. Enabled by default; opt out with `behavior.oneFingerZoom: false`.
 - Prevent accidental selection of rendered PDF page bitmaps when touch-scrolling on iOS, while
   keeping explicit PDF text selection available.
+- Keep Previous and Next search result buttons in sync in custom toolbars that omit the result
+  counter.
 
 ## 0.10.0
 
