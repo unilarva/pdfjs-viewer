@@ -5637,6 +5637,25 @@ test("real mouse input selects PDF text and paints the exact mirrored range", as
   await expect(root.locator(".pdf-search-highlight")).not.toHaveCount(0);
 });
 
+test("page canvases stay non-selectable in both PDF text selection modes @mobile", async ({
+  page,
+}) => {
+  const firstPage = page.locator('#primary .pdf-page[data-page="1"]');
+  const canvas = firstPage.locator(":scope > canvas").first();
+  const userSelect = (locator: Locator) =>
+    locator.evaluate(element => {
+      const style = getComputedStyle(element);
+      return style.getPropertyValue("user-select") || style.getPropertyValue("-webkit-user-select");
+    });
+  expect(await userSelect(canvas)).toBe("none");
+
+  await page.evaluate(() => window.fixture.primary.setTextSelectionMode(true));
+  const textLayer = firstPage.locator(".pdf-text-layer--interactive");
+  expect(await userSelect(textLayer.locator("span").first())).toBe("text");
+  expect(await userSelect(textLayer.locator(".endOfContent"))).toBe("none");
+  expect(await userSelect(canvas)).toBe("none");
+});
+
 test("text-selection mode drag-scrolls when the mouse starts on textless paper", async ({
   page,
 }) => {

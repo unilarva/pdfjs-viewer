@@ -6,6 +6,8 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
 
 - Added one-finger touch zoom: double-tap, hold the second tap, and drag up to zoom out or down
   to zoom in. Enabled by default; opt out with `behavior.oneFingerZoom: false`.
+- Prevent accidental selection of rendered PDF page bitmaps when touch-scrolling on iOS, while
+  keeping explicit PDF text selection available.
 
 ## 0.10.0
 

@@ -64,11 +64,16 @@
     padding-block-start: var(--pdf-page-vgap-scaled, 0px);
     transition: none;
   }
+  /* iOS WebKit can treat a page bitmap as selectable content during a touch gesture. */
+  .pdf-page > canvas {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
   .pdf-detail-canvas {
     position: absolute;
     z-index: 1;
     pointer-events: none;
-    user-select: none;
     max-width: none;
     max-height: none;
   }
@@ -95,6 +100,7 @@
     forced-color-adjust: none;
     transform-origin: 0 0;
     pointer-events: none;
+    -webkit-user-select: none;
     user-select: none;
     --min-font-size: 1;
     --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
@@ -153,6 +159,7 @@
     width: 0 !important;
     height: 0 !important;
     overflow: hidden;
+    -webkit-user-select: none !important;
     user-select: none !important;
   }
   /* Package-specific search and semantic-selection projection layers. */
