@@ -313,10 +313,12 @@ export class DocumentView {
   }
 
   /** Captures view intent plus exact and normalized reading positions. */
-  capturePresentationSnapshot(): Readonly<DocumentViewPresentationSnapshot> {
+  capturePresentationSnapshot(
+    position?: Readonly<{ preferredPage?: number; destinationPage?: number }>,
+  ): Readonly<DocumentViewPresentationSnapshot> {
     return Object.freeze({
       view: this.snapshot(),
-      location: this.captureDocumentLocation(),
+      location: this.captureDocumentLocation(position),
       scrollTop: this.#container.scrollTop,
       scrollLeft: this.#container.scrollLeft,
       scrollWidth: this.#container.scrollWidth,
@@ -560,8 +562,11 @@ export class DocumentView {
     return this.viewportPosition(preferredPage).rowIndex;
   }
 
-  /** Selects a stable page-local reading position from measured viewport geometry. */
-  viewportPosition(preferredPage?: number): Readonly<DocumentViewViewportPosition> {
+  /** Selects a page-local reading position, or measures it on an explicit destination page. */
+  viewportPosition(
+    preferredPage?: number,
+    destinationPage?: number,
+  ): Readonly<DocumentViewViewportPosition> {
     const containerRect = this.#container.getBoundingClientRect();
     const viewport = Object.freeze({
       left: containerRect.left + (this.#container.clientLeft || 0),
@@ -574,8 +579,12 @@ export class DocumentView {
       y: viewport.top + (viewport.bottom - viewport.top) * 0.35,
     });
     const anchorDocumentY = this.#container.scrollTop + (viewport.bottom - viewport.top) * 0.35;
-    const rowIndex = this.#layout.rowIndexAt(anchorDocumentY, this.#scale, this.#rotation);
-    const pages = (this.#layout.rows[rowIndex] ?? []).flatMap(pageNo => {
+    const rowIndex =
+      (destinationPage == null ? undefined : this.#layout.rowIndexForPage(destinationPage)) ??
+      this.#layout.rowIndexAt(anchorDocumentY, this.#scale, this.#rotation);
+    const pageNumbers =
+      destinationPage == null ? (this.#layout.rows[rowIndex] ?? []) : [destinationPage];
+    const pages = pageNumbers.flatMap(pageNo => {
       const wrapper = this.#layout.pageWrapFor(pageNo);
       if (!wrapper) return [];
       const bounds = wrapper.getBoundingClientRect();
@@ -593,12 +602,18 @@ export class DocumentView {
   }
 
   /** Captures the canonical reading anchor in rotation-neutral normalized page space. */
-  captureDocumentLocation(): Readonly<DocumentLocation> | null {
+  captureDocumentLocation({
+    preferredPage,
+    destinationPage,
+  }: Readonly<{
+    preferredPage?: number;
+    destinationPage?: number;
+  }> = {}): Readonly<DocumentLocation> | null {
     if (!this.hasRows || this.#container.clientWidth <= 0 || this.#container.clientHeight <= 0)
       return null;
     const containerBounds = this.#container.getBoundingClientRect();
     if (!(containerBounds.width > 0) || !(containerBounds.height > 0)) return null;
-    const position = this.viewportPosition();
+    const position = this.viewportPosition(preferredPage, destinationPage);
     const wrapperBounds = this.#layout.pageWrapFor(position.pageNo)?.getBoundingClientRect();
     if (!wrapperBounds || !(wrapperBounds.width > 0) || !(wrapperBounds.height > 0)) return null;
     return documentLocationFromDisplay(

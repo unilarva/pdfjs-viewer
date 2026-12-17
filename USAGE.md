@@ -1106,10 +1106,13 @@ Search, outline, thumbnails, links, annotations, page-number
 jumps, document queries, downloads, forms, and layers remain operational, but destinations collapse
 to their page row and presentation navigation does not modify document-local Back/Forward history.
 The page at the viewport's current reading position is preserved when entering, including before a
-scroll has published updated state and when either page of a spread is current. Intentional navigation
-changes the authoritative presentation page; fullscreen resizing and delayed layout measurements do
-not. Exiting restores the original layout, fit, rotation, and explicit zoom around the page reached in
-presentation; when that page did not change, the exact original scroll position is restored.
+scroll has published updated state and when either page of a spread is current. If a viewer-initiated
+jump is in progress or has not yet published its viewport position, entry uses its exact destination.
+Intentional navigation changes the authoritative presentation page; fullscreen resizing and delayed
+layout measurements do not. Exiting restores the original layout, fit, rotation, and explicit zoom
+around the page reached in presentation. If that page did not change, exit restores the captured
+scroll offsets when the geometry still matches, or the captured page-relative reading position if it
+does not.
 
 Swipe or make a quick vertical primary-mouse fling up/down, or tap/click the lower/upper viewport
 third, to move silently to the next/previous page.

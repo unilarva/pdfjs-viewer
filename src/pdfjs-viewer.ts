@@ -305,7 +305,13 @@ const SMOOTH_NAVIGATION_PX_PER_MS = 4;
 const PRESENTATION_PAGE_TRANSITION_MS = 180;
 const PRESENTATION_PAGE_OUTGOING_CLASS = "pdf-presentation-page-outgoing";
 
+type NavigationTarget = Readonly<{
+  page: number;
+  point?: Readonly<{ yRatio: number; xRatio?: number }>;
+}>;
+
 type SmoothNavigation = {
+  target: NavigationTarget;
   targetTop: number;
   targetLeft: number | null;
   startTop: number;
@@ -683,6 +689,8 @@ export class PdfjsViewer {
   // Applied before the first render window is computed.
   #pendingInitialPage: number | null = null;
   #pendingNavTargetPage: number | null = null;
+  #unpublishedNavigation: Readonly<{ target: NavigationTarget; top: number; left: number }> | null =
+    null;
   #pendingNavClearTimer: number | null = null;
   #smoothNavigation: SmoothNavigation | null = null;
 
@@ -3319,14 +3327,42 @@ export class PdfjsViewer {
     try {
       const operation = ++this.#presentationOperationGeneration;
       const documentGeneration = this.#documentGeneration;
-      const viewSnapshot = this.#documentView.capturePresentationSnapshot();
-      const keepPage = Math.min(
-        this.#documentView.pageCount,
-        Math.max(1, this.#documentView.viewportPosition(this.#lastEmittedPage).pageNo),
-      );
-      this.#presentationPageAnchor = keepPage;
       this.#scrollRequestGeneration++;
+      const target = this.#smoothNavigation?.target ?? this.#unpublishedTarget();
+      this.#unpublishedNavigation = null;
       this.#cancelSmoothNavigation();
+      this.#clearPendingNavigationTarget();
+      if (target) {
+        // Resolve against current geometry: zoom or layout may have changed since admission.
+        this.#pendingExplicitNavigationIntent = null;
+        const row = this.#documentView.rowIndexForPage(target.page);
+        const secondInSpread = row != null && this.#documentView.rows[row]?.[1] === target.page;
+        const point = target.point
+          ? this.#documentView.documentPointScrollPosition(
+              target.page,
+              target.point.yRatio,
+              target.point.xRatio,
+            )
+          : null;
+        const top = point?.top ?? this.#documentView.pageRowScrollTop(target.page);
+        if (top != null) {
+          const left =
+            point?.left ??
+            (secondInSpread
+              ? this.#documentView.documentPointScrollPosition(target.page, 0, 0.5)?.left
+              : undefined);
+          this.#docContainerEl.scrollTo({ top, left, behavior: "instant" });
+        }
+      }
+      const viewSnapshot = this.#documentView.capturePresentationSnapshot({
+        preferredPage: this.#lastEmittedPage,
+        destinationPage: target?.page,
+      });
+      const keepPage =
+        target?.page ??
+        viewSnapshot.location?.page ??
+        this.#documentView.viewportPosition(this.#lastEmittedPage).pageNo;
+      this.#presentationPageAnchor = keepPage;
       this.#presentationSnapshot = Object.freeze({
         documentGeneration,
         entryPage: keepPage,
@@ -3355,6 +3391,9 @@ export class PdfjsViewer {
       this.#presentationInput.showControls(true);
       this.#syncModeControls();
       this.#publishPresentationChange();
+      if (!this.#isCurrentPresentationOperation(operation, documentGeneration)) {
+        return this.#presentationFailure("cancelled");
+      }
 
       const wasFullscreen = this.#viewerFullscreen.active;
       this.#presentationFullscreenRequested =
@@ -3369,23 +3408,44 @@ export class PdfjsViewer {
       this.#presentationFullscreenPromise = fullscreenPromise;
 
       try {
-        await this.#performViewOperation({
-          pageLayout: "single",
-          fitMode: "contain",
-          refit: true,
-          keepPage,
-        });
+        const entryPage = () =>
+          this.#isCurrentPresentationOperation(operation, documentGeneration)
+            ? (this.#presentationPageAnchor ?? keepPage)
+            : null;
+        const fitPresentation = () =>
+          this.#performViewOperation({
+            pageLayout: "single",
+            fitMode: "contain",
+            refit: true,
+            keepPage: entryPage,
+          });
+        let fittedPage = await fitPresentation();
         if (!this.#isCurrentPresentationOperation(operation, documentGeneration)) {
           return this.#presentationFailure("cancelled");
         }
-        this.#scrollToPage(keepPage, false, false);
+        this.#scrollToPage(this.#presentationPageAnchor ?? keepPage, false, false);
         await fullscreenPromise;
         if (this.#presentationFullscreenPromise === fullscreenPromise) {
           this.#presentationFullscreenPromise = null;
         }
-        if (!this.#isCurrentPresentationOperation(operation, documentGeneration)) {
-          return this.#presentationFailure("cancelled");
+        let page = entryPage();
+        if (page == null) return this.#presentationFailure("cancelled");
+        // Fullscreen can change the viewport without delivering a resize before settlement.
+        this.#documentView.refreshPresentationViewport();
+        const viewportRefit = !this.#documentView.scalesEqual(
+          this.#documentView.scale,
+          this.#documentView.normalizeScale(this.#documentView.computeFitScale(page)),
+        );
+        if (fittedPage === page && viewportRefit) {
+          fittedPage = await fitPresentation();
+          page = entryPage();
         }
+        while (page != null && fittedPage != null && fittedPage !== page) {
+          fittedPage = await fitPresentation();
+          page = entryPage();
+        }
+        if (page == null) return this.#presentationFailure("cancelled");
+        this.#scrollToPage(page, false, false);
         this.#presentationFullscreenRequested = false;
         this.#syncModeControls();
         return this.#presentationSuccess(true);
@@ -3449,14 +3509,12 @@ export class PdfjsViewer {
         !!this.#pdf
       ) {
         this.#invalidatePendingViewOperations();
-        const restorePage =
-          presentationPage === saved.entryPage ? saved.entryPage : presentationPage;
         const pdf = this.#pdf;
         const pages = this.#documentPageUsage;
         if (pdf && pages) {
           try {
             const row = this.#documentView.referenceRow(
-              restorePage,
+              presentationPage,
               saved.view.view.pageLayout,
               saved.view.view.rotation,
             );
@@ -3477,7 +3535,7 @@ export class PdfjsViewer {
                 "error",
                 "presentation-restore-geometry-failed",
                 "Presentation exit reused retained page geometry after exact preparation failed",
-                { page: restorePage },
+                { page: presentationPage },
                 cause,
               );
             }
@@ -3725,22 +3783,20 @@ export class PdfjsViewer {
         this.#presentationToggleBtnEl.setAttribute("aria-label", label);
       }
     }
-    const row =
-      this.#documentView?.currentRowIndex(this.#presentationPageAnchor ?? this.#lastEmittedPage) ??
-      0;
+    const page = this.#presentationPageAnchor ?? this.#lastEmittedPage;
     const presentationReady = this.#presentationMode && this.#status === "ready";
     this.#presentationInput.setNavigationAvailability(
-      presentationReady && row > 0,
-      presentationReady && row < (this.#documentView?.rows.length ?? 1) - 1,
+      presentationReady && page > 1,
+      presentationReady && page < this.#documentView.pageCount,
     );
   }
 
   #presentationStep(delta: -1 | 1): void {
     if (!this.#presentationMode || !this.#canInteractWithDocument()) return;
-    const row = this.#documentView.currentRowIndex(
-      this.#presentationPageAnchor ?? this.#lastEmittedPage,
-    );
-    this.#scrollToRow(row + delta, false, false);
+    const page = (this.#presentationPageAnchor ?? this.#lastEmittedPage) + delta;
+    if (page >= 1 && page <= this.#documentView.pageCount) {
+      this.#scrollToPage(page, false, false);
+    }
   }
 
   /** Cancels any in-flight visual handoff between presentation pages. */
@@ -3876,16 +3932,16 @@ export class PdfjsViewer {
     await this.rotateTo(this.#initialRotation);
   }
 
-  /** Acquires exact staged-row geometry, then commits only the latest operation. */
+  /** Acquires exact staged-row geometry and returns the page used by the current commit. */
   async #performViewOperation(
     input: Readonly<{
       pageLayout?: PdfjsViewerPageLayout;
       fitMode?: PdfjsViewerFitModeSelection;
       rotation?: PdfjsViewerRotation;
       refit: boolean;
-      keepPage?: number;
+      keepPage?: number | (() => number | null);
     }>,
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     if (!this.#canInteractWithDocument()) return;
     if (input.rotation === undefined) this.#pendingRotationRequest = null;
     const pdf = this.#pdf;
@@ -3893,19 +3949,29 @@ export class PdfjsViewer {
     if (!pdf || !pages) return;
     const generation = this.#documentGeneration;
     const operation = ++this.#viewOperationGeneration;
-    const keepPage =
-      input.keepPage ??
-      this.#pendingNavTargetPage ??
-      this.#documentView.pageAtViewportReadingPosition();
-    const row = this.#documentView.referenceRow(
-      keepPage,
-      input.pageLayout ?? this.#documentView.pageLayout,
-      input.rotation ?? this.#documentView.rotation,
-    );
-    const prepared = await this.#prepareRowGeometry(pages, row);
-    if (!this.#isCurrentDocument(pdf, generation) || operation !== this.#viewOperationGeneration)
-      return;
-    this.#recordPreparedPageGeometry(prepared);
+    const requestedPage = input.keepPage;
+    let keepPage =
+      typeof requestedPage === "function"
+        ? requestedPage()
+        : (requestedPage ??
+          this.#pendingNavTargetPage ??
+          this.#documentView.pageAtViewportReadingPosition());
+    while (keepPage != null) {
+      const row = this.#documentView.referenceRow(
+        keepPage,
+        input.pageLayout ?? this.#documentView.pageLayout,
+        input.rotation ?? this.#documentView.rotation,
+      );
+      const prepared = await this.#prepareRowGeometry(pages, row);
+      if (!this.#isCurrentDocument(pdf, generation) || operation !== this.#viewOperationGeneration)
+        return;
+      this.#recordPreparedPageGeometry(prepared);
+      // Presentation navigation may move the fit reference during geometry preparation.
+      const currentPage = typeof requestedPage === "function" ? requestedPage() : keepPage;
+      if (currentPage === keepPage) break;
+      keepPage = currentPage;
+    }
+    if (keepPage == null) return;
     this.#abortTransientZoom();
     const result = this.#documentView.commitView({ ...input, keepPage });
     this.#applyViewResult(result);
@@ -3915,6 +3981,7 @@ export class PdfjsViewer {
     this.#syncResetRotationControl();
     this.#updateFitUI();
     this.#emitStateChange();
+    return keepPage;
   }
 
   async #prepareRowGeometry(
@@ -4564,7 +4631,7 @@ export class PdfjsViewer {
   public nextRow(smooth: boolean = true): void {
     this.#assertReadyDocument("nextRow");
     if (typeof smooth !== "boolean") throw new TypeError("PdfjsViewer: smooth must be a boolean");
-    if (this.#presentationMode) smooth = false;
+    if (this.#presentationMode) return this.#presentationStep(1);
     const idx = this.#navigationRowIndex();
     if (idx < this.#documentView.rows.length - 1) {
       this.#releasePendingExplicitMovement();
@@ -4580,7 +4647,7 @@ export class PdfjsViewer {
   public previousRow(smooth: boolean = true): void {
     this.#assertReadyDocument("previousRow");
     if (typeof smooth !== "boolean") throw new TypeError("PdfjsViewer: smooth must be a boolean");
-    if (this.#presentationMode) smooth = false;
+    if (this.#presentationMode) return this.#presentationStep(-1);
     const idx = this.#navigationRowIndex();
     if (idx > 0) {
       this.#releasePendingExplicitMovement();
@@ -6289,8 +6356,8 @@ export class PdfjsViewer {
     }
     this.#abortTransientZoom();
     const keepPage =
-      this.#pendingNavTargetPage ??
       (this.#presentationMode ? this.#presentationPageAnchor : null) ??
+      this.#pendingNavTargetPage ??
       this.#documentView.viewportPosition(this.#lastEmittedPage).pageNo;
     this.#documentView.refreshPresentationViewport();
     if (this.#documentView.fitActive && this.#canInteractWithDocument()) {
@@ -7682,7 +7749,7 @@ export class PdfjsViewer {
    * requests instead of extending the requested destination.
    */
   #navigationRowIndex(): number {
-    const pendingPage = this.#presentationPageAnchor ?? this.#pendingNavTargetPage;
+    const pendingPage = this.#pendingNavTargetPage;
     const pendingIndex =
       pendingPage == null ? undefined : this.#documentView.rowIndexForPage(pendingPage);
     return pendingIndex ?? this.#documentView.currentRowIndex(this.#lastEmittedPage);
@@ -7696,17 +7763,19 @@ export class PdfjsViewer {
    * @param smooth - Whether scrolling should animate smoothly (`true`) or jump
    *                 instantly (`false`). Defaults to `true`.
    * @param trackMotion - Whether an instant jump should influence render direction.
+   * @param requestedPage - Exact target when the command names a page in a spread.
    */
-  #scrollToRow(index: number, smooth = true, trackMotion = true): void {
+  #scrollToRow(index: number, smooth = true, trackMotion = true, requestedPage?: number): void {
     this.#cancelOneFingerZoom();
     this.#documentView.clearNavigationPoint();
-    this.#scrollRequestGeneration++;
+    const scrollRequest = ++this.#scrollRequestGeneration;
+    this.#unpublishedNavigation = null;
     index = this.#clamp(index, 0, this.#documentView.rows.length - 1);
     const presentationSourceIndex = this.#presentationMode
       ? this.#documentView.currentRowIndex(this.#presentationPageAnchor ?? this.#lastEmittedPage)
       : null;
     if (this.#presentationMode) {
-      this.#presentationPageAnchor = this.#documentView.rows[index]?.[0] ?? 1;
+      this.#presentationPageAnchor = requestedPage ?? this.#documentView.rows[index]?.[0] ?? 1;
     }
     if (!smooth) {
       this.#cancelSmoothNavigation();
@@ -7719,6 +7788,13 @@ export class PdfjsViewer {
       // Assignment is synchronous, allowing API navigation to reprioritize before
       // the deferred scroll event gives old speculative work another admission slot.
       this.#documentView.scrollToRow(index, false, trackMotion);
+      if (
+        !this.#presentationMode &&
+        requestedPage != null &&
+        scrollRequest === this.#scrollRequestGeneration
+      ) {
+        this.#rememberUnpublishedNavigation({ page: requestedPage });
+      }
       this.#scheduleScrollDerivedState();
     } else {
       const targetPage = this.#documentView.rows[index]?.[0] ?? 1;
@@ -7726,10 +7802,13 @@ export class PdfjsViewer {
       if (this.#scrollBehavior(true) === "auto") {
         this.#cancelSmoothNavigation();
         this.#documentView.scrollToRow(index, false, trackMotion);
+        if (scrollRequest === this.#scrollRequestGeneration) {
+          this.#rememberUnpublishedNavigation({ page: requestedPage ?? targetPage });
+        }
         this.#scheduleScrollDerivedState();
       } else {
         const targetTop = this.#documentView.pageRowScrollTop(targetPage) ?? 0;
-        this.#startSmoothNavigation(targetTop);
+        this.#startSmoothNavigation({ page: requestedPage ?? targetPage }, targetTop);
       }
       this.#syncPageNumber(targetPage);
       this.#updatePageNavDisabled(index);
@@ -7786,6 +7865,7 @@ export class PdfjsViewer {
     if (this.#scrollRaf != null) return;
     this.#scrollRaf = this.#documentLifetime.requestAnimationFrame(() => {
       this.#scrollRaf = null;
+      this.#unpublishedNavigation = null;
       if (this.#zoomGesture.touchScrollLocked && this.#zoomGesture.touchZoomInputActive) {
         this.#zoomGesture.syncTouchScrollLock(this.#zoomGestureHost);
         this.#scrollPendingDuringTouchZoom = true;
@@ -7820,12 +7900,9 @@ export class PdfjsViewer {
       const reachedPendingRow =
         presentationPage == null && pendingPage != null && pendingIndex === idx;
       if (reachedPendingRow) {
-        this.#pendingNavTargetPage = null;
+        this.#clearPendingNavigationTarget();
         if (!this.#smoothNavigation && !this.#pendingExplicitNavigationIntent?.usePosition)
           this.#pendingExplicitNavigationIntent = null;
-        this.#pendingNavClearTimer = this.#documentLifetime.clearTimeout(
-          this.#pendingNavClearTimer,
-        );
       }
       // Publish arrival in this frame: the final animation write may not produce
       // another scroll callback after pending-target ownership is released.
@@ -7851,7 +7928,7 @@ export class PdfjsViewer {
    */
   #scrollToPage(pageNo: number, smooth = false, trackMotion = true): void {
     const idx = this.#documentView.rowIndexForPage(pageNo);
-    if (idx != null) this.#scrollToRow(idx, smooth, trackMotion);
+    if (idx != null) this.#scrollToRow(idx, smooth, trackMotion, pageNo);
   }
 
   /** Captures an active document location without retaining view or DOM objects. */
@@ -7948,6 +8025,7 @@ export class PdfjsViewer {
     this.#documentView.clearNavigationPoint();
     this.#navigationIntentGeneration++;
     this.#pendingExplicitNavigationIntent = null;
+    this.#unpublishedNavigation = null;
   }
 
   /** Releases only installed movement state without superseding unresolved semantic requests. */
@@ -7990,7 +8068,22 @@ export class PdfjsViewer {
     recordHistory: boolean,
     preserveFocus = false,
   ): Readonly<{ moved: boolean; positioned: boolean }> {
-    if (!this.#isCurrentNavigationIntent(navigation) || !this.#navigationIntentWouldMove(intent)) {
+    if (!this.#isCurrentNavigationIntent(navigation)) {
+      return Object.freeze({ moved: false, positioned: false });
+    }
+    if (!this.#navigationIntentWouldMove(intent)) {
+      const pending = this.#unpublishedTarget();
+      if (
+        !this.#presentationMode &&
+        !intent.usePosition &&
+        pending &&
+        pending.page !== intent.page &&
+        this.#documentView.rowIndexForPage(pending.page) ===
+          this.#documentView.rowIndexForPage(intent.page)
+      ) {
+        // A second leaf in the same row needs no scroll or history entry.
+        this.#rememberUnpublishedNavigation({ page: intent.page });
+      }
       return Object.freeze({ moved: false, positioned: false });
     }
     // A fractional target can round to the offset the browser already displays.
@@ -8120,7 +8213,11 @@ export class PdfjsViewer {
   }
 
   /** Starts or retargets viewer-owned bounded smooth navigation. */
-  #startSmoothNavigation(targetTop: number, targetLeft: number | null = null): void {
+  #startSmoothNavigation(
+    target: NavigationTarget,
+    targetTop: number,
+    targetLeft: number | null = null,
+  ): void {
     const startTop = this.#docContainerEl.scrollTop;
     const startLeft = this.#docContainerEl.scrollLeft;
     const distance = Math.hypot(targetTop - startTop, (targetLeft ?? startLeft) - startLeft);
@@ -8130,6 +8227,7 @@ export class PdfjsViewer {
       SMOOTH_NAVIGATION_MAX_DURATION_MS,
     );
     const navigation = this.#smoothNavigation ?? {
+      target,
       targetTop,
       targetLeft,
       startTop,
@@ -8138,6 +8236,7 @@ export class PdfjsViewer {
       duration,
       raf: null,
     };
+    navigation.target = target;
     navigation.targetTop = targetTop;
     navigation.targetLeft = targetLeft;
     navigation.startTop = startTop;
@@ -8180,15 +8279,36 @@ export class PdfjsViewer {
   #cancelSmoothNavigation(): void {
     if (!this.#smoothNavigation) return;
     this.#smoothNavigation = null;
+    this.#clearPendingNavigationTarget();
+    this.#scheduleScrollDerivedState();
+  }
+
+  /** Clears ordinary-layout target ownership, including instant reduced-motion jumps. */
+  #clearPendingNavigationTarget(): void {
     this.#pendingNavTargetPage = null;
     this.#pendingNavClearTimer = this.#documentLifetime.clearTimeout(this.#pendingNavClearTimer);
-    this.#scheduleScrollDerivedState();
   }
 
   /** Cancels only installed smooth movement while unresolved semantic requests retain authority. */
   #cancelNavigationFromUserInput(): void {
+    this.#unpublishedNavigation = null;
     this.#releasePendingExplicitMovement();
     this.#cancelSmoothNavigation();
+  }
+
+  /** Retains the exact instant destination until the viewport reading position is published. */
+  #rememberUnpublishedNavigation(target: NavigationTarget): void {
+    const { scrollTop: top, scrollLeft: left } = this.#docContainerEl;
+    this.#unpublishedNavigation = { target, top, left };
+  }
+
+  /** Gives direct scrolling priority over the most recent instant jump. */
+  #unpublishedTarget(): NavigationTarget | null {
+    const saved = this.#unpublishedNavigation;
+    return saved?.top === this.#docContainerEl.scrollTop &&
+      saved.left === this.#docContainerEl.scrollLeft
+      ? saved.target
+      : null;
   }
 
   /** Executes model-selected movement and reports whether spot positioning succeeded. */
@@ -8205,16 +8325,22 @@ export class PdfjsViewer {
         intent.xRatio,
       );
       if (target) {
+        this.#unpublishedNavigation = null;
         this.#cancelSmoothNavigation();
         if (this.#scrollBehavior(intent.smooth) === "smooth") {
           this.#setPendingNavigationTarget(intent.page);
-          this.#startSmoothNavigation(target.top, target.left);
+          this.#startSmoothNavigation(
+            { page: intent.page, point: intent },
+            target.top,
+            target.left,
+          );
         } else {
           this.#docContainerEl.scrollTo({
             top: target.top,
             ...(target.left == null ? {} : { left: target.left }),
             behavior: intent.preservePoint ? "instant" : "auto",
           });
+          this.#rememberUnpublishedNavigation({ page: intent.page, point: intent });
           if (intent.preservePoint) {
             this.#scrollRequestGeneration++;
             this.#documentView.preserveNavigationPoint(
@@ -8234,7 +8360,7 @@ export class PdfjsViewer {
 
   /** Tests the exact current scroll position against a resolved semantic intent. */
   #navigationIntentWouldMove(intent: DocumentNavigationIntent): boolean {
-    if (this.#presentationMode) return this.#pageJumpWouldMove(intent.page);
+    if (this.#presentationMode) return intent.page !== this.#presentationPageAnchor;
     if (!intent.usePosition) return this.#pageJumpWouldMove(intent.page);
     const target = this.#documentView.documentPointScrollPosition(
       intent.page,

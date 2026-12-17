@@ -797,6 +797,319 @@ test("presentation mode preserves a viewport page before deferred page state is 
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(3);
 });
 
+for (const { fullscreen, reducedMotion } of [
+  { fullscreen: false, reducedMotion: "no-preference" },
+  { fullscreen: true, reducedMotion: "no-preference" },
+  { fullscreen: false, reducedMotion: "reduce" },
+] as const) {
+  test(`presentation mode preserves the exact ${reducedMotion === "reduce" ? "instant" : "smooth"} jump with fullscreen ${fullscreen ? "enabled" : "disabled"}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    await page.evaluate(async fullscreen => {
+      const viewer = window.fixture.primary;
+      const root = document.querySelector<HTMLElement>("#primary")!;
+      let owner: Element | null = null;
+      Object.defineProperty(document, "fullscreenEnabled", { value: fullscreen });
+      Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+      root.requestFullscreen = async () => {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        owner = root;
+        root.style.height = "1080px";
+        document.dispatchEvent(new Event("fullscreenchange"));
+        window.dispatchEvent(new Event("resize"));
+      };
+      document.exitFullscreen = async () => {
+        owner = null;
+        root.style.height = "";
+        document.dispatchEvent(new Event("fullscreenchange"));
+        window.dispatchEvent(new Event("resize"));
+      };
+      await viewer.load("/queue-fixture.pdf", { initialPage: 29 });
+      await viewer.setPageLayout("double");
+    }, fullscreen);
+    await expect
+      .poll(() => page.evaluate(() => window.fixture.primary.state.currentPage))
+      .toBeGreaterThan(20);
+
+    const container = page.locator("#primary .pdf-container");
+    const entry = await container.evaluate(async (element, reducedMotion) => {
+      const viewer = window.fixture.primary;
+      if (reducedMotion === "reduce") viewer.zoomTo(2);
+      const sourceTop = element.scrollTop;
+      if (reducedMotion === "reduce") {
+        viewer.navigateToPage(39);
+        viewer.navigateToPage(40); // Same row offset, but a different presentation page.
+      } else {
+        element.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+        // Outside presentation, End announces the first page of the last row (39-40).
+        if (viewer.state.currentPage !== 39) throw new Error("End did not target the last spread");
+      }
+      const smoothScrollPending = element.scrollTop === sourceTop;
+      // Invalidate the pixels the animation originally targeted, without yielding a frame.
+      if (reducedMotion === "no-preference") viewer.zoomTo(2);
+      const result = await viewer.enterPresentationMode();
+      return { result, smoothScrollPending };
+    }, reducedMotion);
+    expect(entry).toMatchObject({
+      result: { ok: true, presentationMode: true, fullscreen },
+      smoothScrollPending: reducedMotion === "no-preference",
+    });
+
+    const expectPageAtReadingAnchor = async (layout: "single" | "double") => {
+      await expect
+        .poll(() =>
+          container.evaluate(element => {
+            const { currentPage, pageLayout } = window.fixture.primary.state;
+            const viewport = element.getBoundingClientRect();
+            const target = element
+              .querySelector('.pdf-page[data-page="40"]')!
+              .getBoundingClientRect();
+            const anchorX = viewport.left + element.clientLeft + element.clientWidth / 2;
+            const anchorY = viewport.top + element.clientTop + element.clientHeight * 0.35;
+            return {
+              currentPage,
+              pageLayout,
+              targetVisible:
+                anchorX >= target.left &&
+                anchorX <= target.right &&
+                anchorY >= target.top &&
+                anchorY <= target.bottom,
+            };
+          }),
+        )
+        .toEqual({ currentPage: 40, pageLayout: layout, targetVisible: true });
+    };
+    await expectPageAtReadingAnchor("single");
+    expect(await page.evaluate(() => window.fixture.primary.exitPresentationMode())).toMatchObject({
+      ok: true,
+      presentationMode: false,
+      fullscreen: false,
+    });
+    await expectPageAtReadingAnchor("double");
+  });
+}
+
+for (const smooth of [false, true]) {
+  test(`presentation mode keeps ${smooth ? "a smooth" : "an instant"} positioned destination before the viewport update`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const container = page.locator("#primary .pdf-container");
+    const positionedEntry = await page.evaluate(async smooth => {
+      Object.defineProperty(document, "fullscreenEnabled", { value: false });
+      const viewer = window.fixture.primary;
+      await viewer.setPageLayout("single");
+      viewer.zoomTo(2);
+      const destination = await viewer.navigateToPdfNamedDestination("section:far", {
+        smooth,
+        spotWithinPage: true,
+      });
+      const result = await viewer.enterPresentationMode();
+      return { destination, result };
+    }, smooth);
+    expect(positionedEntry).toMatchObject({
+      destination: { ok: true, positioned: true },
+      result: { ok: true, presentationMode: true },
+    });
+    await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(1);
+    await page.evaluate(() => window.fixture.primary.exitPresentationMode());
+    // The page bottom is restored at the viewport top, or at the reading line if geometry changed.
+    await expect
+      .poll(() =>
+        container.evaluate(element => {
+          const viewport = element.getBoundingClientRect();
+          const firstPage = element
+            .querySelector('.pdf-page[data-page="1"]')!
+            .getBoundingClientRect();
+          const offset = firstPage.bottom - viewport.top - element.clientTop;
+          return offset >= -1 && offset <= element.clientHeight * 0.35 + 1;
+        }),
+      )
+      .toBe(true);
+  });
+}
+
+test("fullscreen reflow fits the presentation page, not the last ordinary row target", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    await viewer.load("/print-mixed-fixture.pdf");
+    await viewer.setPageLayout("book");
+  });
+  const entry = await page.evaluate(() => {
+    const viewer = window.fixture.primary;
+    const root = document.querySelector<HTMLElement>("#primary")!;
+    let owner: Element | null = null;
+    Object.defineProperty(document, "fullscreenEnabled", { value: true });
+    Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+    root.requestFullscreen = async () => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      owner = root;
+      root.style.height = "800px";
+      document.dispatchEvent(new Event("fullscreenchange"));
+      window.dispatchEvent(new Event("resize"));
+    };
+    root.addEventListener(
+      "pdf:presentationmodechange",
+      () => queueMicrotask(() => viewer.nextRow()),
+      { once: true },
+    );
+    viewer.nextRow(); // Reduced motion jumps to the spread [2, 3] without yielding a frame.
+    return viewer.enterPresentationMode();
+  });
+  expect(entry).toMatchObject({ ok: true, presentationMode: true, fullscreen: true });
+  await page.evaluate(async () => {
+    // Let the resize deferred during entry run before checking its fit reference.
+    for (let frame = 0; frame < 4; frame++) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    }
+  });
+  await expect
+    .poll(() =>
+      page.locator("#primary .pdf-container").evaluate(container => {
+        const target = container.querySelector('.pdf-page[data-page="3"]')!.getBoundingClientRect();
+        return {
+          currentPage: window.fixture.primary.state.currentPage,
+          height: container.clientHeight,
+          fits:
+            target.height <= container.clientHeight + 1 &&
+            target.width <= container.clientWidth + 1,
+        };
+      }),
+    )
+    .toEqual({ currentPage: 3, height: 800, fits: true });
+});
+
+test("presentation entry fits a newer page when pending fullscreen is denied without a resize", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(async () => {
+    const container = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    container.style.cssText = "width: 1100px; height: 650px; flex: none; overflow: hidden";
+    const viewer = window.fixture.primary;
+    await viewer.load("/print-mixed-fixture.pdf");
+    await viewer.setPageLayout("book");
+  });
+  const entry = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    const root = document.querySelector<HTMLElement>("#primary")!;
+    const container = root.querySelector<HTMLElement>(".pdf-container")!;
+    Object.defineProperty(document, "fullscreenEnabled", { value: true });
+    root.requestFullscreen = () =>
+      new Promise<void>((_, reject) => {
+        const onState = () => {
+          if (viewer.state.pageLayout !== "single") return;
+          root.removeEventListener("pdf:statechange", onState);
+          queueMicrotask(() => {
+            viewer.nextRow();
+            viewer.nextRow();
+            reject(new DOMException("Fullscreen denied by test", "NotAllowedError"));
+          });
+        };
+        root.addEventListener("pdf:statechange", onState);
+      });
+    const result = await viewer.enterPresentationMode();
+    const target = container.querySelector('.pdf-page[data-page="3"]')!.getBoundingClientRect();
+    return { result, fits: target.height <= container.clientHeight + 1 };
+  });
+  expect(entry).toMatchObject({
+    result: { ok: true, presentationMode: true, fullscreen: false },
+    fits: true,
+  });
+  await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(3);
+});
+
+test("presentation entry fits the resized viewport before reporting fullscreen success", async ({
+  page,
+}) => {
+  const entry = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    const root = document.querySelector<HTMLElement>("#primary")!;
+    const container = root.querySelector<HTMLElement>(".pdf-container")!;
+    let owner: Element | null = null;
+    Object.defineProperty(document, "fullscreenEnabled", { value: true });
+    Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+    root.requestFullscreen = () =>
+      new Promise<void>(resolve => {
+        const onState = () => {
+          if (viewer.state.pageLayout !== "single" || !viewer.state.presentationMode) return;
+          root.removeEventListener("pdf:statechange", onState);
+          queueMicrotask(() => {
+            container.style.cssText = "width: 1100px; height: 400px; flex: none; overflow: hidden";
+            owner = root;
+            document.dispatchEvent(new Event("fullscreenchange"));
+            resolve();
+          });
+        };
+        root.addEventListener("pdf:statechange", onState);
+      });
+    const result = await viewer.enterPresentationMode();
+    const target = container.querySelector('.pdf-page[data-page="1"]')!.getBoundingClientRect();
+    return {
+      result,
+      height: container.clientHeight,
+      fits: target.height <= container.clientHeight + 1,
+    };
+  });
+  expect(entry).toMatchObject({
+    result: { ok: true, presentationMode: true, fullscreen: true },
+    height: 400,
+    fits: true,
+  });
+});
+
+test("fullscreen entry realigns the page when only presentation row height changes", async ({
+  page,
+}) => {
+  await page.evaluate(async () => {
+    const container = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    container.style.cssText = "width: 350px; height: 600px; flex: none; overflow: hidden";
+    await window.fixture.primary.load("/queue-fixture.pdf", { initialPage: 5 });
+  });
+  const entry = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    const root = document.querySelector<HTMLElement>("#primary")!;
+    const container = root.querySelector<HTMLElement>(".pdf-container")!;
+    let owner: Element | null = null;
+    let initialFit = 0;
+    Object.defineProperty(document, "fullscreenEnabled", { value: true });
+    Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+    root.requestFullscreen = () =>
+      new Promise<void>(resolve => {
+        const onState = () => {
+          if (viewer.state.pageLayout !== "single" || !viewer.state.presentationMode) return;
+          root.removeEventListener("pdf:statechange", onState);
+          queueMicrotask(() => {
+            initialFit = viewer.state.scale;
+            container.style.height = "800px";
+            owner = root;
+            document.dispatchEvent(new Event("fullscreenchange"));
+            resolve();
+          });
+        };
+        root.addEventListener("pdf:statechange", onState);
+      });
+    const result = await viewer.enterPresentationMode();
+    const target = container.querySelector('.pdf-page[data-page="5"]')!.getBoundingClientRect();
+    const anchor =
+      container.getBoundingClientRect().top + container.clientTop + container.clientHeight * 0.35;
+    return {
+      result,
+      aligned: target.top <= anchor && anchor <= target.bottom,
+      sameScale: initialFit === viewer.state.scale,
+    };
+  });
+  expect(entry).toMatchObject({
+    result: { ok: true, presentationMode: true, fullscreen: true },
+    aligned: true,
+    sameScale: true,
+  });
+});
+
 test("@mobile presentation navigation fades the outgoing page unless reduced motion is requested", async ({
   page,
 }) => {
@@ -862,7 +1175,7 @@ test("presentation transition owns resize reflow until its page is committed", a
     };
     documentState.exitFullscreen = () => {
       owner = null;
-      root.style.height = "720px";
+      root.style.height = "";
       document.dispatchEvent(new Event("fullscreenchange"));
       window.dispatchEvent(new Event("resize"));
       return Promise.resolve();
@@ -871,17 +1184,21 @@ test("presentation transition owns resize reflow until its page is committed", a
   await page.evaluate(async () => {
     await window.fixture.primary.load("/queue-fixture.pdf?presentation-resize");
     await window.fixture.primary.setPageLayout("book");
+    window.fixture.primary.zoomTo(2);
     window.fixture.primary.navigateToPage(30);
+    const container = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    container.scrollLeft = container.scrollWidth - container.clientWidth - 40;
   });
-  await page.waitForTimeout(2100);
-  const pageBeforePresentation = await page.evaluate(
-    () => window.fixture.primary.state.currentPage,
-  );
-  expect(pageBeforePresentation).toBeGreaterThanOrEqual(30);
-  expect(pageBeforePresentation).toBeLessThanOrEqual(31);
-  const embeddedHeight = await page
-    .locator("#primary .pdf-container")
-    .evaluate((element: HTMLElement) => element.clientHeight);
+  const pageBeforePresentation = 31;
+  await expect
+    .poll(() => page.evaluate(() => window.fixture.primary.state.currentPage))
+    .toBe(pageBeforePresentation);
+  const container = page.locator("#primary .pdf-container");
+  const embedded = await container.evaluate(element => ({
+    height: element.clientHeight,
+    left: element.scrollLeft,
+    top: element.scrollTop,
+  }));
 
   const entry = await page.evaluate(() => window.fixture.probePresentationResizeTransition());
   expect(entry).toMatchObject({
@@ -891,7 +1208,7 @@ test("presentation transition owns resize reflow until its page is committed", a
     pageLayout: "single",
     fitMode: "contain",
   });
-  expect(entry.containerHeight).toBeGreaterThan(embeddedHeight);
+  expect(entry.containerHeight).toBeGreaterThan(embedded.height);
   await page.evaluate(async () => {
     const root = document.querySelector<HTMLElement>("#primary")!;
     for (const height of [900, 760, 1040, 820]) {
@@ -918,6 +1235,32 @@ test("presentation transition owns resize reflow until its page is committed", a
     )
     .toBe(true);
 
+  await page.evaluate(() => window.fixture.primary.exitPresentationMode());
+  await expect
+    .poll(() =>
+      container.evaluate((element, saved) => {
+        const viewport = element.getBoundingClientRect();
+        const leaf = element.querySelector('.pdf-page[data-page="31"]')!.getBoundingClientRect();
+        const x = viewport.left + element.clientLeft + element.clientWidth / 2;
+        const y = viewport.top + element.clientTop + element.clientHeight * 0.35;
+        return {
+          page: window.fixture.primary.state.currentPage,
+          layout: window.fixture.primary.state.pageLayout,
+          offsetsRestored:
+            Math.abs(element.scrollLeft - saved.left) <= 1 &&
+            Math.abs(element.scrollTop - saved.top) <= 1,
+          readingAnchorIsOnSecondPage:
+            leaf.left <= x && x <= leaf.right && leaf.top <= y && y <= leaf.bottom,
+        };
+      }, embedded),
+    )
+    .toEqual({
+      page: pageBeforePresentation,
+      layout: "book",
+      offsetsRestored: true,
+      readingAnchorIsOnSecondPage: true,
+    });
+  await page.evaluate(() => window.fixture.primary.enterPresentationMode());
   await page.evaluate(() => window.fixture.primary.navigateToPage(35));
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(35);
   await page.evaluate(async () => {
