@@ -72,7 +72,12 @@ import {
   type ViewerFullscreenResult,
 } from "./viewer-fullscreen.js";
 import { PresentationInputController } from "./presentation-input.js";
-import { BoundaryControlPress } from "./boundary-control-press.js";
+import {
+  enableReadyControl,
+  hideUnavailableElement,
+  NavigationControlAvailability,
+} from "./viewer-control-state.js";
+import { ViewerNavigationControls } from "./viewer-navigation-controls.js";
 import { ViewerPrintSetup } from "./viewer-print-setup.js";
 import { ViewerDocumentInformation } from "./viewer-document-information.js";
 import { RasterWorkCoordinator } from "./raster-work-coordinator.js";
@@ -499,17 +504,9 @@ export class PdfjsViewer {
 
   // --- Navigation, zoom, and profile controls ---
 
-  #prevPageBtnEl: HTMLButtonElement | null = null;
-  #nextPageBtnEl: HTMLButtonElement | null = null;
-  #previousBoundaryControlPress: BoundaryControlPress | null = null;
-  #nextBoundaryControlPress: BoundaryControlPress | null = null;
-  #pageNumEl: HTMLInputElement | null = null;
-  #pageNumberEditing = false;
-  #pageCountEl: HTMLElement | null = null;
-  #navigationHistoryBackBtnEl: HTMLButtonElement | null = null;
-  #navigationHistoryForwardBtnEl: HTMLButtonElement | null = null;
-  #deferredNavigationControls: Map<HTMLButtonElement, () => void> | undefined;
-  #pointNavigationFocus: HTMLButtonElement | null = null;
+  #navigationControls: ViewerNavigationControls | null = null;
+  #presentationControlAvailability: NavigationControlAvailability | undefined;
+  #presentationNavigationFocus: HTMLButtonElement | null = null;
   #downloadBtnEl: HTMLAnchorElement | null = null;
   #downloadFilledDocumentBtnEl: HTMLButtonElement | null = null;
   #downloadFilledDocumentBusy = false;
@@ -1037,12 +1034,18 @@ export class PdfjsViewer {
       });
 
       // --- Navigation controls ---
-      this.#prevPageBtnEl = ui.navigation.previous;
-      this.#nextPageBtnEl = ui.navigation.next;
-      this.#pageNumEl = ui.navigation.pageNumber;
-      this.#pageCountEl = ui.navigation.pageCount;
-      this.#navigationHistoryBackBtnEl = ui.navigationHistory.back;
-      this.#navigationHistoryForwardBtnEl = ui.navigationHistory.forward;
+      this.#navigationControls = ViewerNavigationControls.bind(
+        ui,
+        this.#features.navigationHistory,
+        this.#viewerLifetime,
+        this.#behavior.longPressMs,
+        {
+          step: (delta, smooth) => (delta < 0 ? this.previousRow(smooth) : this.nextRow(smooth)),
+          jump: page => this.#scrollToPageWithHistory(page, true),
+          back: () => this.goBack(),
+          forward: () => this.goForward(),
+        },
+      );
       this.#fullscreenToggleBtnEl = this.#features.fullscreen ? ui.fullscreen.toggle : null;
       this.#presentationToggleBtnEl = this.#features.presentation ? ui.presentation.toggle : null;
       this.#presentationInput = new PresentationInputController({
@@ -1056,10 +1059,12 @@ export class PdfjsViewer {
         callbacks: {
           canInteract: () => this.#canInteractWithDocument(),
           setNavigationControlDisabled: (button, disabled) =>
-            this.#setNavigationControlDisabled(
+            (this.#presentationControlAvailability ??=
+              new NavigationControlAvailability()).setDisabled(
+              this.#documentLifetime,
               button,
               disabled,
-              this.#pointNavigationFocus === button,
+              this.#presentationNavigationFocus === button,
               true,
             ),
           step: delta => this.#presentationStep(delta),
@@ -1078,30 +1083,6 @@ export class PdfjsViewer {
           isFormControlTarget: target => this.#documentPresentation.isFormControlTarget(target),
         },
       });
-      if (!this.#features.navigationHistory) {
-        for (const control of [
-          this.#navigationHistoryBackBtnEl,
-          this.#navigationHistoryForwardBtnEl,
-        ]) {
-          if (!control) continue;
-          control.disabled = true;
-          control.setAttribute("aria-disabled", "true");
-        }
-        const backGroup = this.#navigationHistoryBackBtnEl?.closest(
-          ".pdf-navigation-history-controls",
-        );
-        const forwardGroup = this.#navigationHistoryForwardBtnEl?.closest(
-          ".pdf-navigation-history-controls",
-        );
-        if (backGroup instanceof this.#ownerWindow.HTMLElement && backGroup === forwardGroup)
-          this.#hideUnavailableElement(backGroup);
-        else {
-          this.#hideUnavailableElement(this.#navigationHistoryBackBtnEl);
-          this.#hideUnavailableElement(this.#navigationHistoryForwardBtnEl);
-        }
-        this.#navigationHistoryBackBtnEl = null;
-        this.#navigationHistoryForwardBtnEl = null;
-      }
       this.#syncNavigationHistoryControls();
 
       // Accessibility: Ensure container is focusable
@@ -1150,7 +1131,7 @@ export class PdfjsViewer {
       );
       for (const input of this.#screenWakeLockInputs) {
         normalizeScreenWakeLockPolicy(input.dataset.pdfScreenWakeLock);
-        this.#enableReadyControl(input);
+        enableReadyControl(input);
       }
       // --- Rendering profile toggles (optional) ---
       this.#renderingProfileGroupEl = ui.menu.renderingProfile;
@@ -4774,8 +4755,7 @@ export class PdfjsViewer {
     this.#layerPageDependencies.clear();
     this.#documentView.clearPageOverlays();
     this.#cancelPresentationMode(true);
-    this.#previousBoundaryControlPress?.reset();
-    this.#nextBoundaryControlPress?.reset();
+    this.#navigationControls?.resetInteractions();
     this.#controlledPrintAdmission = null;
     this.#documentPrint.reset();
     this.#viewerPrintSetup?.resetDocument();
@@ -4885,8 +4865,12 @@ export class PdfjsViewer {
     this.#pdfFilename = null;
     this.#syncDownloadControl();
     this.#lastEmittedPage = 1;
-    if (this.#pageCountEl) this.#pageCountEl.textContent = "?";
-    this.#syncPageNumber(1);
+    this.#navigationControls?.setPageCount(0);
+    this.#navigationControls?.syncPage(this.#documentLifetime, {
+      page: 1,
+      canStepBack: false,
+      canStepForward: false,
+    });
     this.#documentView.resetDocument();
     this.#searchQuery = "";
     this.#searchMatches = [];
@@ -4931,8 +4915,6 @@ export class PdfjsViewer {
    */
   #releaseViewerInfrastructure(): void {
     this.#viewerScreenWakeLock?.destroy();
-    this.#previousBoundaryControlPress?.reset();
-    this.#nextBoundaryControlPress?.reset();
     this.#presentationInput.destroy();
     this.#viewerLifetime.cancel();
     this.#viewerPrintSetup?.destroy();
@@ -5454,43 +5436,20 @@ export class PdfjsViewer {
     }
   }
 
-  /** Hides package-owned or policy-ineligible UI. */
-  #hideUnavailableElement(element: HTMLElement | null): void {
-    if (!element) return;
-    element.hidden = true;
-    element.style.setProperty("display", "none", "important");
-    element.setAttribute("aria-hidden", "true");
-    element.setAttribute("inert", "");
-  }
-
   /** Hides a disabled control and a label for it within the control's container. */
   #hideUnavailableControl(element: HTMLElement | null): void {
-    this.#hideUnavailableElement(element);
+    hideUnavailableElement(element);
     const label =
       Array.from(element?.parentElement?.querySelectorAll("label") ?? []).find(
         candidate => candidate.control === element,
       ) ?? null;
-    this.#hideUnavailableElement(label);
-  }
-
-  /** Restores a known control whose server-rendered disabled state ends at document readiness. */
-  #enableReadyControl(element: HTMLElement | null): void {
-    if (!element) return;
-    element.removeAttribute("disabled");
-    if (element.getAttribute("aria-disabled") === "true") element.removeAttribute("aria-disabled");
-    if (element.dataset.sbDisabled === "1") delete element.dataset.sbDisabled;
-    if (element.dataset.sbDisabledTabindex === "1") {
-      if (element.getAttribute("tabindex") === "-1") element.removeAttribute("tabindex");
-      delete element.dataset.sbDisabledTabindex;
-    }
+    hideUnavailableElement(label);
   }
 
   /** Applies document readiness to every document-dependent generated or custom control. */
   #syncReadyControls(enabled: boolean): void {
+    this.#navigationControls?.setReady(enabled);
     const controls: Array<HTMLElement | null> = [
-      this.#prevPageBtnEl,
-      this.#nextPageBtnEl,
-      this.#pageNumEl,
       this.#autoFitBtnEl,
       this.#autoFitMenuBtnEl,
       this.#zoomSliderEl,
@@ -5515,15 +5474,14 @@ export class PdfjsViewer {
     ];
     for (const control of controls) {
       if (!control) continue;
-      if (enabled) this.#enableReadyControl(control);
+      if (enabled) enableReadyControl(control);
       else {
         control.setAttribute("disabled", "");
         control.setAttribute("aria-disabled", "true");
       }
     }
     if (enabled)
-      this.#updatePageNavDisabled(this.#documentView.currentRowIndex(this.#lastEmittedPage));
-    this.#syncNavigationHistoryControls();
+      this.#syncPageControls(null, this.#documentView.currentRowIndex(this.#lastEmittedPage));
     this.#syncResetRotationControl();
     this.#syncModeControls();
   }
@@ -5560,7 +5518,7 @@ export class PdfjsViewer {
       }
     }
     if (this.#ownedUiEl && this.#availableRenderingProfiles.length < 2) {
-      this.#hideUnavailableElement(
+      hideUnavailableElement(
         this.#renderingProfileGroupEl?.closest("fieldset") ?? this.#renderingProfileGroupEl,
       );
     }
@@ -5873,7 +5831,7 @@ export class PdfjsViewer {
   #applyViewResult(result: DocumentViewTransactionResult, clearPoint = true): void {
     if (result.kind === "unchanged") return;
     if (clearPoint) {
-      this.#pointNavigationFocus = null;
+      this.#clearNavigationControlFocus();
       this.#documentView.clearNavigationPoint();
     }
     if (result.change.rotationChanged)
@@ -6001,8 +5959,7 @@ export class PdfjsViewer {
       ...documentOptions,
       ...(documentOptions.httpHeaders ? { httpHeaders: { ...documentOptions.httpHeaders } } : {}),
     };
-    this.#previousBoundaryControlPress?.reset();
-    this.#nextBoundaryControlPress?.reset();
+    this.#navigationControls?.resetInteractions();
     this.#presentationInput.reset();
     this.#documentLifetime.cancel();
     this.#documentLifetime = this.#createLifecycleScope();
@@ -6279,7 +6236,7 @@ export class PdfjsViewer {
   async #afterPdfLoaded(pdf: PDFJS.PDFDocumentProxy, generation: number): Promise<void> {
     if (!this.#isCurrentDocument(pdf, generation)) return;
 
-    if (this.#pageCountEl) this.#pageCountEl.textContent = String(pdf.numPages);
+    this.#navigationControls?.setPageCount(pdf.numPages);
 
     // Read PDF preferred layout before first layout
     const preferredLayout = await this.#readPreferredLayout(pdf, generation);
@@ -6348,7 +6305,7 @@ export class PdfjsViewer {
       }),
     );
     this.#lastObservedScrollTop = this.#docContainerEl.scrollTop;
-    this.#updatePageNavDisabled(this.#documentView.currentRowIndex(this.#lastEmittedPage));
+    this.#syncPageControls(null, this.#documentView.currentRowIndex(this.#lastEmittedPage));
     this.#documentThumbnails.setActivePages(
       this.#documentView.rows[this.#documentView.currentRowIndex(this.#lastEmittedPage)] ?? [
         initialReferencePage,
@@ -6559,7 +6516,6 @@ export class PdfjsViewer {
    */
   #wireUI(): void {
     this.#wireDocumentPointerInput();
-    this.#wireNavigationControls();
     this.#wireZoomGestures();
     this.#wireSidebarInput();
     this.#wireViewControls();
@@ -6671,69 +6627,6 @@ export class PdfjsViewer {
     const stopAutoScroll = () => this.#pointerScroll.onAutoScrollEnd(host);
     this.#on(this.#docContainerEl, "mouseup", stopAutoScroll);
     this.#on(this.#docContainerEl, "mouseleave", stopAutoScroll);
-  }
-
-  #wireNavigationControls(): void {
-    if (this.#navigationHistoryBackBtnEl)
-      this.#on(this.#navigationHistoryBackBtnEl, "click", () => this.goBack());
-    if (this.#navigationHistoryForwardBtnEl)
-      this.#on(this.#navigationHistoryForwardBtnEl, "click", () => this.goForward());
-    // Prev/Next: click = one row; long-press = first/last page with history.
-    if (this.#prevPageBtnEl) {
-      const previousButton = this.#prevPageBtnEl;
-      this.#previousBoundaryControlPress = new BoundaryControlPress({
-        button: previousButton,
-        longPressMs: this.#behavior.longPressMs,
-        timers: this.#viewerLifetime,
-        canPress: () =>
-          this.#canInteractWithDocument() &&
-          !previousButton.disabled &&
-          !this.#deferredNavigationControls?.has(previousButton),
-        onShortPress: () => this.previousRow(),
-        onLongPress: () => this.#scrollToPageWithHistory(1, true),
-        listen: (target, type, listener, options) => this.#on(target, type, listener, options),
-      });
-    }
-    if (this.#nextPageBtnEl) {
-      const nextButton = this.#nextPageBtnEl;
-      this.#nextBoundaryControlPress = new BoundaryControlPress({
-        button: nextButton,
-        longPressMs: this.#behavior.longPressMs,
-        timers: this.#viewerLifetime,
-        canPress: () =>
-          this.#canInteractWithDocument() &&
-          !nextButton.disabled &&
-          !this.#deferredNavigationControls?.has(nextButton),
-        onShortPress: () => this.nextRow(),
-        onLongPress: () => this.#scrollToPageWithHistory(this.#documentView.pageCount, true),
-        listen: (target, type, listener, options) => this.#on(target, type, listener, options),
-      });
-    }
-    if (this.#pageCountEl) {
-      const pageCountElement = this.#pageCountEl;
-      const LONG_PRESS_MS = this.#behavior.longPressMs;
-      let pageCountTimer: number | null = null;
-      const clearPageCountTimer = () => {
-        pageCountTimer = this.#documentLifetime.clearTimeout(pageCountTimer);
-      };
-
-      this.#on(pageCountElement, "pointerdown", () => {
-        if (!this.#canInteractWithDocument()) return;
-        const txt = pageCountElement.textContent?.trim() || "";
-        if (!txt || txt === "0" || txt === "?") return;
-        clearPageCountTimer();
-        pageCountTimer = this.#documentLifetime.setTimeout(() => {
-          const currentTxt = pageCountElement.textContent?.trim() || "";
-          if (!currentTxt || currentTxt === "0" || currentTxt === "?") return;
-          this.#scrollToPageWithHistory(this.#documentView.pageCount, true);
-        }, LONG_PRESS_MS);
-      });
-      const cancelPageCountPress = () => clearPageCountTimer();
-      this.#on(pageCountElement, "pointerup", cancelPageCountPress);
-      this.#on(pageCountElement, "pointerleave", cancelPageCountPress);
-      this.#on(pageCountElement, "pointercancel", cancelPageCountPress);
-      this.#on(pageCountElement, "blur", cancelPageCountPress);
-    }
   }
 
   #wireZoomGestures(): void {
@@ -7107,66 +7000,6 @@ export class PdfjsViewer {
 
     // Zoom slider (optional)
     if (this.#zoomSliderEl) this.#wireZoomSlider();
-
-    if (this.#pageNumEl) {
-      const pageNumberInput = this.#pageNumEl;
-      this.#on(pageNumberInput, "input", () => {
-        this.#pageNumberEditing = true;
-      });
-      this.#on(pageNumberInput, "blur", () => {
-        this.#syncPageNumber(this.#pendingNavTargetPage ?? this.#lastEmittedPage);
-      });
-      this.#on(pageNumberInput, "beforeinput", (e: InputEvent) => {
-        if (e.data && !/^\d+$/.test(e.data)) {
-          e.preventDefault();
-        }
-      });
-
-      this.#on(pageNumberInput, "keydown", e => {
-        // Jump to typed page number
-        if (e.key === "Enter") {
-          this.#pageNumberEditing = false;
-          const desired = parseInt(pageNumberInput.value, 10);
-          if (!isNaN(desired) && desired >= 1 && desired <= this.#documentView.pageCount) {
-            this.#scrollToPageWithHistory(desired, true);
-          } else {
-            this.#syncPageNumber(this.#lastEmittedPage);
-          }
-        }
-        // Change pages with some keys in the input field
-        if (e.key === "ArrowUp" || e.key === "PageUp") {
-          e.preventDefault();
-          this.previousRow(false);
-        } else if (e.key === "ArrowDown" || e.key === "PageDown") {
-          e.preventDefault();
-          this.nextRow(false);
-        } else if (e.key === " " || e.key === "Spacebar") {
-          e.preventDefault();
-          if (e.shiftKey) this.previousRow(false);
-          else this.nextRow(false);
-        }
-        e.stopPropagation(); // prevent interfering with viewer keys
-      });
-      // Scroll wheel on input
-      this.#on(
-        pageNumberInput,
-        "wheel",
-        e => {
-          const target = e.target as HTMLElement;
-          if (target === pageNumberInput) {
-            e.preventDefault();
-            if (e.deltaY < 0) {
-              this.previousRow(false);
-            } else if (e.deltaY > 0) {
-              this.nextRow(false);
-            }
-          }
-        },
-        { passive: false },
-      );
-      // Clamp on blur
-      this.#on(pageNumberInput, "blur", () => this.#jumpToPageInput(true));
-    }
   }
 
   #wirePanelsAndSearch(): void {
@@ -7313,23 +7146,6 @@ export class PdfjsViewer {
     this.#presentedSearchMatches = null;
     this.#searchPos = -1;
     this.#updateSearchCount();
-  }
-
-  /**
-   * Attempts to navigate to a user-specified page number from the input field.
-   *
-   * @param snapBack - If `true`, and the input value is invalid,
-   *                   the page number input will reset to the last valid page.
-   */
-  #jumpToPageInput(snapBack = false): void {
-    const pageNumberInput = this.#pageNumEl;
-    if (!pageNumberInput) return;
-    const desired = parseInt(pageNumberInput.value, 10);
-    if (!isNaN(desired) && desired >= 1 && desired <= this.#documentView.pageCount) {
-      this.#scrollToPageWithHistory(desired, true);
-    } else if (snapBack) {
-      pageNumberInput.value = String(this.#lastEmittedPage);
-    }
   }
 
   // --- Page layout and automatic fitting ---
@@ -7640,8 +7456,7 @@ export class PdfjsViewer {
 
       const idx = this.#documentView.rowIndexForPage(targetPage) ?? 0;
       const firstPageInRow = this.#documentView.rows[idx]?.[0] ?? targetPage;
-      this.#syncPageNumber(firstPageInRow);
-      this.#updatePageNavDisabled(idx);
+      this.#syncPageControls(firstPageInRow, idx);
     } else if (this.#pendingInitialPage != null && this.#documentView.pageCount > 0) {
       const target = this.#clamp(this.#pendingInitialPage, 1, this.#documentView.pageCount);
       this.#pendingInitialPage = null;
@@ -7652,8 +7467,7 @@ export class PdfjsViewer {
       // Best-effort UI sync (scroll handler will also run).
       const idx = this.#documentView.rowIndexForPage(target) ?? 0;
       const firstPageInRow = this.#documentView.rows[idx]?.[0] ?? target;
-      this.#syncPageNumber(firstPageInRow);
-      this.#updatePageNavDisabled(idx);
+      this.#syncPageControls(firstPageInRow, idx);
     }
 
     this.#reconcileRendering();
@@ -7916,8 +7730,7 @@ export class PdfjsViewer {
         ? { pageNo: this.#documentView.rows[row]?.[0] ?? targetPage, rowIndex: row }
         : this.#documentView.viewportPosition(targetPage);
     const generation = this.#scrollRequestGeneration;
-    this.#syncPageNumber(position.pageNo);
-    this.#updatePageNavDisabled(position.rowIndex);
+    this.#syncPageControls(position.pageNo, position.rowIndex);
     if (
       generation === this.#scrollRequestGeneration &&
       documentGeneration === this.#documentGeneration
@@ -7965,13 +7778,6 @@ export class PdfjsViewer {
     });
   }
 
-  /** Passive scroll updates must not replace an uncommitted page-number draft. */
-  #syncPageNumber(page: number, preserveDraft = false): void {
-    if (preserveDraft && this.#pageNumberEditing) return;
-    this.#pageNumberEditing = false;
-    if (this.#pageNumEl) this.#pageNumEl.value = String(page);
-  }
-
   /** Coalesces scroll-derived facade state and defers it across touch pinch ownership. */
   #scheduleScrollDerivedState(): void {
     if (this.#scrollRaf != null) return;
@@ -8017,8 +7823,7 @@ export class PdfjsViewer {
     const status = this.#status;
     const pendingIndex =
       pendingPage == null ? null : this.#documentView.rowIndexForPage(pendingPage);
-    this.#syncPageNumber(pendingPage ?? currentPage, true);
-    this.#updatePageNavDisabled(pendingIndex ?? idx);
+    this.#syncPageControls(pendingPage ?? currentPage, pendingIndex ?? idx, true);
     if (
       generation !== this.#scrollRequestGeneration ||
       documentGeneration !== this.#documentGeneration ||
@@ -8145,7 +7950,7 @@ export class PdfjsViewer {
     departure: Readonly<DocumentLocation> | null;
   }> {
     this.#pagePointAdmissionBarrier = pointOrder;
-    this.#pointNavigationFocus = null;
+    this.#clearNavigationControlFocus();
     this.#documentView.clearNavigationPoint();
     const navigationGeneration = ++this.#navigationIntentGeneration;
     this.#settlePendingExplicitNavigation();
@@ -8162,7 +7967,7 @@ export class PdfjsViewer {
   /** Invalidates pending async/deferred navigation without changing document history. */
   #invalidateNavigationIntent(): void {
     this.#pagePointAdmissionBarrier = this.#pagePointRequestOrder;
-    this.#pointNavigationFocus = null;
+    this.#clearNavigationControlFocus();
     this.#documentView.clearNavigationPoint();
     this.#navigationIntentGeneration++;
     this.#pendingExplicitNavigationIntent = null;
@@ -8171,7 +7976,7 @@ export class PdfjsViewer {
 
   /** Releases only installed movement state without superseding unresolved semantic requests. */
   #releasePendingExplicitMovement(): void {
-    this.#pointNavigationFocus = null;
+    this.#clearNavigationControlFocus();
     this.#documentView.clearNavigationPoint();
     this.#pendingExplicitNavigationIntent = null;
   }
@@ -8235,11 +8040,11 @@ export class PdfjsViewer {
     // A fractional target can round to the offset the browser already displays.
     let pointPositioned: boolean | undefined;
     if (intent.preservePoint) {
-      this.#pointNavigationFocus =
-        [this.#prevPageBtnEl, this.#nextPageBtnEl].find(
-          button =>
-            button && (button.getRootNode() as Document | ShadowRoot).activeElement === button,
-        ) ?? (this.#presentationMode ? this.#presentationInput.focusedNavigationControl() : null);
+      const toolbarFocused = this.#navigationControls?.preserveFocusedControl();
+      this.#presentationNavigationFocus =
+        !toolbarFocused && this.#presentationMode
+          ? this.#presentationInput.focusedNavigationControl()
+          : null;
       const { scrollTop, scrollLeft } = this.#docContainerEl;
       const rowOnly = this.#presentationMode;
       pointPositioned = this.#executeNavigationIntent(intent);
@@ -8273,82 +8078,20 @@ export class PdfjsViewer {
     return Object.freeze({ moved: true, positioned });
   }
 
-  /** Owns disabled and ARIA state for optional generated or custom history controls. */
+  /** Projects history availability without handing the toolbar the history model. */
   #syncNavigationHistoryControls(preserveForwardFocus = false): void {
-    const ready = this.#features.navigationHistory && this.#status === "ready" && !this.#destroyed;
-    const back = this.#navigationHistoryBackBtnEl;
-    if (back) {
-      const disabled = !ready || !this.#documentNavigationHistory.canGoBack;
-      back.setAttribute("aria-disabled", String(disabled));
-      back.disabled = disabled;
-    }
-
-    const forward = this.#navigationHistoryForwardBtnEl;
-    if (!forward) return;
-    this.#setNavigationControlDisabled(
-      forward,
-      !this.#canInteractWithDocument() || !this.#documentNavigationHistory.canGoForward,
+    this.#navigationControls?.syncHistory(
+      this.#documentLifetime,
+      this.#status === "ready" && !this.#destroyed && this.#documentNavigationHistory.canGoBack,
+      this.#canInteractWithDocument() && this.#documentNavigationHistory.canGoForward,
       this.#canInteractWithDocument() && preserveForwardFocus,
-      true,
     );
   }
 
-  /** Keeps a focused, unavailable navigation control inert until it blurs. */
-  #setNavigationControlDisabled(
-    control: HTMLButtonElement,
-    disabled: boolean,
-    preserveFocus: boolean,
-    ownsAria: boolean,
-  ): void {
-    const previous = this.#deferredNavigationControls?.get(control);
-    const scope = this.#documentLifetime;
-    if (
-      !disabled ||
-      !scope.active ||
-      (!preserveFocus && !previous) ||
-      control.disabled ||
-      (control.getRootNode() as Document | ShadowRoot).activeElement !== control
-    ) {
-      previous?.();
-      if (ownsAria && control.getAttribute("aria-disabled") !== String(disabled))
-        control.setAttribute("aria-disabled", String(disabled));
-      control.toggleAttribute("disabled", disabled);
-      return;
-    }
-    if (previous) return;
-    const previousAria = control.getAttribute("aria-disabled");
-    control.setAttribute("aria-disabled", "true");
-    const deferrals = (this.#deferredNavigationControls ??= new Map());
-    const release = () => {
-      if (deferrals.get(control) !== release) return;
-      deferrals.delete(control);
-      if (!ownsAria) {
-        if (previousAria === null) control.removeAttribute("aria-disabled");
-        else control.setAttribute("aria-disabled", previousAria);
-      }
-      unlistenBlur();
-      unlistenClick();
-      unlistenAbort();
-    };
-    const unlistenBlur = scope.listen(control, "blur", () => {
-      if (!scope.active || deferrals.get(control) !== release) return;
-      release();
-      control.disabled = true;
-    });
-    const unlistenClick = scope.listen(
-      control,
-      "click",
-      event => {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      },
-      true,
-    );
-    const unlistenAbort = scope.listen(scope.signal, "abort", () => {
-      release();
-      control.disabled = true;
-    });
-    deferrals.set(control, release);
+  /** Clears a positioned navigation's focus hints without dropping active disable deferrals. */
+  #clearNavigationControlFocus(): void {
+    this.#navigationControls?.clearPreservedFocus();
+    this.#presentationNavigationFocus = null;
   }
 
   /** Keeps a programmatic target authoritative while smooth scrolling crosses intermediate rows. */
@@ -8623,29 +8366,14 @@ export class PdfjsViewer {
     }
   }
 
-  /**
-   * Updates the enabled/disabled state of the page navigation buttons
-   * based on the currently active page index.
-   *
-   * @param idx - The current page index (0-based).
-   *              Disables "previous" if idx is the first page,
-   *              and disables "next" if idx is the last page.
-   */
-  #updatePageNavDisabled(idx: number) {
-    if (this.#prevPageBtnEl)
-      this.#setNavigationControlDisabled(
-        this.#prevPageBtnEl,
-        idx <= 0,
-        this.#pointNavigationFocus === this.#prevPageBtnEl,
-        false,
-      );
-    if (this.#nextPageBtnEl)
-      this.#setNavigationControlDisabled(
-        this.#nextPageBtnEl,
-        idx >= this.#documentView.rows.length - 1,
-        this.#pointNavigationFocus === this.#nextPageBtnEl,
-        false,
-      );
+  /** Projects the facade-selected page and its row boundaries before publication. */
+  #syncPageControls(page: number | null, row: number, preserveDraft = false): void {
+    this.#navigationControls?.syncPage(this.#documentLifetime, {
+      page,
+      canStepBack: row > 0,
+      canStepForward: row < this.#documentView.rows.length - 1,
+      preserveDraft,
+    });
     this.#syncModeControls();
   }
 

@@ -21,6 +21,8 @@ export const sourceEntries = Object.freeze([
   "src/document-page-usage.ts",
   "src/document-page-sources.ts",
   "src/viewer-ui-discovery.ts",
+  "src/viewer-navigation-controls.ts",
+  "src/viewer-control-state.ts",
   "src/viewer-fullscreen.ts",
   "src/viewer-screen-wake-lock.ts",
   "src/presentation-input.ts",

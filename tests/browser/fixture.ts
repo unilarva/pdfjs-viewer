@@ -148,6 +148,7 @@ declare global {
       probeInvalidConstructorOptions(): Record<string, boolean>;
       probeUiDiscoveryContracts(variant?: "default" | "custom"): Promise<Record<string, boolean>>;
       probeNavigationHistoryBindingOwnership(): Record<string, boolean>;
+      probeExternalNavigationControls(): Promise<Record<string, boolean>>;
       probeDeferredInitialLoad(): Promise<Record<string, boolean | number | string | null>>;
       probeSourceDescriptors(): Promise<Record<string, string | null>>;
       probeDestroyedDownloadControl(): Promise<Record<string, boolean>>;
@@ -2816,6 +2817,186 @@ window.fixture = {
         ui: { mode: "default", sidebar: { primaryViews: ["outline", "outline"] } },
       }),
     };
+  },
+  async probeExternalNavigationControls() {
+    const frame = document.createElement("iframe");
+    frame.style.cssText = "width: 620px; height: 480px";
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    const doc = win.document;
+    const root = doc.createElement("section");
+    const container = doc.createElement("div");
+    container.style.cssText = "height: 320px; overflow: auto";
+    root.append(container);
+    const toolbar = doc.createElement("nav");
+    const pageNumber = doc.createElement("input");
+    pageNumber.inputMode = "numeric";
+    pageNumber.setAttribute("aria-label", "Caller page number");
+    pageNumber.dataset.sbDisabled = pageNumber.dataset.sbDisabledTabindex = "1";
+    pageNumber.disabled = true;
+    pageNumber.tabIndex = -1;
+    const pageCount = doc.createElement("span");
+    const previous = doc.createElement("button");
+    const next = doc.createElement("button");
+    const back = doc.createElement("button");
+    const forward = doc.createElement("button");
+    toolbar.append(previous, pageNumber, pageCount, next, back, forward);
+    doc.body.append(toolbar, root);
+
+    const viewer = new PdfjsViewer({
+      rootEl: root,
+      runtime,
+      ui: "custom",
+      uiBindings: {
+        container,
+        navigation: { previous, next, pageNumber, pageCount },
+        navigationHistory: { back, forward },
+      },
+      behavior: { longPressMs: 120 },
+    });
+    const load = async () => {
+      if (!(await viewer.load("/fixture.pdf")).ok) throw new Error("External toolbar load failed");
+    };
+    const waitForPage = async (target: number) => {
+      for (let frame = 0; frame < 60 && viewer.state.currentPage !== target; frame++)
+        await new Promise<void>(resolve => win.requestAnimationFrame(() => resolve()));
+      return viewer.state.currentPage === target;
+    };
+    const key = (key: string) =>
+      pageNumber.dispatchEvent(
+        new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+    const draft = (value: string) => {
+      pageNumber.value = value;
+      pageNumber.dispatchEvent(new win.InputEvent("input", { bubbles: true }));
+    };
+    const startCountPress = () => pageCount.dispatchEvent(new win.PointerEvent("pointerdown"));
+    try {
+      await load();
+      const readyProjection =
+        !pageNumber.disabled &&
+        !pageNumber.hasAttribute("tabindex") &&
+        !pageNumber.hasAttribute("data-sb-disabled") &&
+        pageCount.textContent === "3" &&
+        previous.disabled &&
+        back.getAttribute("aria-disabled") === "true";
+
+      pageNumber.focus();
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionstart"));
+      draft("12");
+      viewer.nextRow(false);
+      const projectionDeferred = (await waitForPage(2)) && pageNumber.value === "12";
+      draft("1");
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionend", { data: "" }));
+      const cancelledCompositionReconciled = projectionDeferred && pageNumber.value === "2";
+      viewer.previousRow(false);
+      if (!(await waitForPage(1))) throw new Error("External toolbar could not return to page one");
+
+      draft("3");
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionstart"));
+      draft("12");
+      draft("");
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionend", { data: "" }));
+      const priorDraftRestored = pageNumber.value === "3";
+
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionstart"));
+      draft("2abc");
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionend", { data: "2abc" }));
+      key("Enter");
+      const malformedDraftRejected = pageNumber.value === "1" && !viewer.state.canGoBack;
+
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionstart"));
+      draft("2");
+      key("Enter");
+      const composingEnterIgnored = viewer.state.currentPage === 1 && pageNumber.value === "2";
+      pageNumber.dispatchEvent(new win.CompositionEvent("compositionend", { data: "2" }));
+      key("Enter");
+      const enteredPage = await waitForPage(2);
+      const historyProjected = !back.disabled && forward.disabled && !previous.disabled;
+      draft("3");
+      pageNumber.blur();
+      const blurDiscarded = pageNumber.value === "2" && viewer.state.currentPage === 2;
+      back.click();
+      const backWorked = await waitForPage(1);
+      forward.click();
+      const forwardWorked = await waitForPage(2);
+
+      // Holding the count reads the projected document count, not caller-edited text.
+      pageCount.textContent = "?";
+      startCountPress();
+      const countWorked = await waitForPage(3);
+      let closing: Promise<void> | undefined;
+      previous.addEventListener(
+        "blur",
+        () => {
+          closing = viewer.close();
+        },
+        { once: true },
+      );
+      // Simulate native synchronous blur without depending on engine focus timing.
+      const toggle = previous.toggleAttribute;
+      previous.toggleAttribute = function (name, force) {
+        const present = toggle.call(this, name, force);
+        if (name === "disabled" && present) this.dispatchEvent(new win.FocusEvent("blur"));
+        return present;
+      };
+      let nextReenabled = false;
+      next.toggleAttribute = function (name, force) {
+        const present = toggle.call(this, name, force);
+        if (closing && name === "disabled" && !present) nextReenabled = true;
+        return present;
+      };
+      try {
+        viewer.navigateToPage(1);
+        await waitForPage(1);
+      } finally {
+        Reflect.deleteProperty(previous, "toggleAttribute");
+        Reflect.deleteProperty(next, "toggleAttribute");
+      }
+      const reentrantCloseKeptNextDisabled = !!closing && next.disabled && !nextReenabled;
+      await (closing ?? viewer.close());
+      const closedProjection =
+        pageNumber.disabled &&
+        previous.disabled &&
+        next.disabled &&
+        pageCount.textContent === "?" &&
+        pageNumber.value === "1" &&
+        back.disabled &&
+        forward.disabled;
+      await load();
+      startCountPress();
+      await load();
+      await new Promise<void>(resolve => win.setTimeout(resolve, 160));
+      const stalePressCancelled = viewer.state.currentPage === 1 && pageNumber.value === "1";
+
+      viewer.setUiText({ labels: { currentPage: "Generated page number" } });
+      viewer.destroy();
+      const unwired = key("PageDown"); // An installed listener would prevent default.
+      const callerMarkupPreserved =
+        toolbar.contains(pageNumber) &&
+        pageNumber.getAttribute("aria-label") === "Caller page number";
+      return {
+        readyProjection,
+        cancelledCompositionReconciled,
+        priorDraftRestored,
+        malformedDraftRejected,
+        composingEnterIgnored,
+        enteredPage,
+        historyProjected,
+        blurDiscarded,
+        backWorked,
+        forwardWorked,
+        countWorked,
+        reentrantCloseKeptNextDisabled,
+        closedProjection,
+        stalePressCancelled,
+        unwired,
+        callerMarkupPreserved,
+      };
+    } finally {
+      viewer.destroy();
+      frame.remove();
+    }
   },
   async probeDeferredInitialLoad() {
     const host = document.createElement("section");

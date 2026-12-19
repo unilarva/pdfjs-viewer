@@ -457,6 +457,43 @@ test("history publication remains safe when a state listener navigates reentrant
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(1);
 });
 
+test("Forward replay from Back blur does not leave stale history controls", async ({ page }) => {
+  const back = page.locator("#primary .pdf-navigation-history-back-btn");
+  const forward = page.locator("#primary .pdf-navigation-history-forward-btn");
+  await page.evaluate(() => window.fixture.primary.navigateToPage(2));
+  await expect(back).toBeEnabled();
+  const replayed = await back.evaluate((button: HTMLButtonElement) => {
+    const viewer = window.fixture.primary;
+    const disabled = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "disabled")!;
+    let wentForward = false;
+    button.addEventListener(
+      "blur",
+      () => {
+        wentForward = viewer.goForward();
+      },
+      { once: true },
+    );
+    // Simulate the synchronous blur some browsers dispatch when disabling a control.
+    Object.defineProperty(button, "disabled", {
+      configurable: true,
+      get: disabled.get,
+      set(value: boolean) {
+        disabled.set!.call(button, value);
+        if (value) button.dispatchEvent(new FocusEvent("blur"));
+      },
+    });
+    try {
+      return { wentBack: viewer.goBack(), wentForward, canGoForward: viewer.state.canGoForward };
+    } finally {
+      Reflect.deleteProperty(button, "disabled");
+    }
+  });
+  expect(replayed).toEqual({ wentBack: true, wentForward: true, canGoForward: false });
+  await expect(back).toBeEnabled();
+  await expect(forward).toBeDisabled();
+  await expect(forward).toHaveAttribute("aria-disabled", "true");
+});
+
 test("history commits after movement and reentrant Back keeps Forward ARIA consistent", async ({
   page,
 }) => {
@@ -2185,6 +2222,7 @@ test("destroyed viewer rejects fit commands without mutating state", async ({ pa
 test("@mobile passive scroll reconciliation preserves a page-number draft until submit or blur", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
   const input = page.locator("#primary .pdf-page-number-input");
   await input.fill("2");
   await page.locator("#primary .pdf-container").evaluate(container => {
@@ -2198,6 +2236,44 @@ test("@mobile passive scroll reconciliation preserves a page-number draft until 
   await input.fill("999");
   await input.blur();
   await expect(input).toHaveValue("2");
+
+  // An edit back to the currently projected page is still a draft.
+  await input.fill("3");
+  await input.fill("2");
+  await page.locator("#primary .pdf-container").evaluate(container => {
+    container.scrollTop = container.scrollHeight;
+    container.dispatchEvent(new Event("scroll"));
+  });
+  await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(3);
+  await expect(input).toHaveValue("2");
+  await input.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(2);
+});
+
+test("external navigation controls in an iframe project state and release their interactions", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(
+    page.evaluate(() => window.fixture.probeExternalNavigationControls()),
+  ).resolves.toEqual({
+    readyProjection: true,
+    cancelledCompositionReconciled: true,
+    priorDraftRestored: true,
+    malformedDraftRejected: true,
+    composingEnterIgnored: true,
+    enteredPage: true,
+    historyProjected: true,
+    blurDiscarded: true,
+    backWorked: true,
+    forwardWorked: true,
+    countWorked: true,
+    reentrantCloseKeptNextDisabled: true,
+    closedProjection: true,
+    stalePressCancelled: true,
+    unwired: true,
+    callerMarkupPreserved: true,
+  });
 });
 
 test("page navigation chains rapid button and keyboard requests from the pending destination", async ({

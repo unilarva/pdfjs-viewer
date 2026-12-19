@@ -129,6 +129,8 @@ All other source modules are private implementation details for package maintain
 | `document-progress-feedback.ts`        | Optional native document-progress DOM and transition timer state.                                                                                                                       |
 | `viewer-options.ts`                    | Constructor option validation and immutable normalization.                                                                                                                              |
 | `viewer-ui-discovery.ts`               | Direct-binding and stable-selector resolution into one DOM contract.                                                                                                                    |
+| `viewer-navigation-controls.ts`        | Toolbar page and history bindings, control-local input and press state, navigation commands, and DOM projection.                                                                        |
+| `viewer-control-state.ts`              | Shared DOM readiness and visibility helpers, including focus-safe button disabling.                                                                                                     |
 | `viewer-dialog.ts`                     | Shared native-modal backdrop dismissal, opener restoration, and listener lifetime.                                                                                                      |
 | `viewer-document-information.ts`       | Generated default-UI document-information handoff, safe DOM projection, stale-result rejection, and reset.                                                                              |
 | `viewer-print-setup.ts`                | One generated/custom print-dialog listener lifetime, control normalization, latest-wins preflight, localized feedback, disclosure, cancellation, and cached no-work text refresh owner. |
@@ -494,6 +496,15 @@ host markup. `.pdf-search-extension` and
 slots in generated markup. They are not discovered viewer bindings, and the pure renderer
 does not accept raw HTML. The default menu places its menu slot after primary actions and
 before the Text Selection action.
+
+`ViewerNavigationControls` receives the resolved toolbar page and history bindings as a group. It
+owns their listeners, drafts and composition, press recognition, and focus/ARIA behavior. The facade
+projects document readiness, current or pending page, row boundaries, and history availability, and
+the controls send row steps, page jumps, and history commands back. The controls neither read the
+viewer state nor choose destinations or commit history. Document replacement resets local input and
+press state; the viewer scope removes listeners on destroy or construction rollback. With no bound
+controls, there is no controller. Generated labels still refresh through the existing default UI
+text path; direct bindings keep caller-provided labels and structure.
 
 `core.css` is the functional viewer-surface contract: page geometry, annotations, XFA, text layers,
 selection/search overlays, pinch behavior, sidebar-panel hidden state, thumbnail-canvas sizing,
@@ -1824,10 +1835,9 @@ facade path after the new owner is installed.
 
 #### Viewer UI Controller
 
-A later private viewer UI controller could own the package-managed control DOM discovered by
-`viewer-ui-discovery.ts`. Its purpose would be one-way projection of facade state into generated and
-custom controls plus semantic user intents back to the facade or navigation coordinator. To be complete,
-it would need to own:
+The toolbar navigation controls already use a dedicated owner. Other package-managed controls may
+follow that boundary in cohesive domains where it removes coordination. A further extraction would
+project facade state into generated and custom controls and send semantic intents back. Candidates include:
 
 - The structured discovered-control references instead of exploding them into parallel facade fields.
 - Viewer-lifetime control listeners and exact teardown, readiness/disabled state, pressed/selected values,

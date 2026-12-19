@@ -13,6 +13,8 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
 - Preserve the exact destination when entering presentation mode during or immediately after a page
   jump, including jumps to the second page of a spread.
 - Preserve newer navigation when presentation exit restores the previous layout and zoom.
+- Keep page-number input drafts from triggering navigation on blur or while composing text with an
+  input method. Enter submits the page number after composition ends.
 
 ## 0.10.0
 

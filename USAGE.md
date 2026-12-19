@@ -1205,8 +1205,10 @@ and host-owned navigation-state restoration do not. History is bounded to 100 lo
 when the document is replaced, closed, or destroyed.
 
 Internal PDF links, committed page-number input, and thumbnail selection use bounded smooth
-scrolling. Initial document positioning remains immediate, and all requested smooth movement becomes
-immediate when the configured reduced-motion policy applies.
+scrolling. Press Enter to submit a page number after any text composition has ended. Leaving the
+field without submitting discards the draft and restores the viewer's page display. Initial document
+positioning remains immediate, and all requested smooth movement becomes immediate when the
+configured reduced-motion policy applies.
 
 This feature never calls browser history or changes a URL. `PdfjsViewerNavigationStateAdapter` and
 the hash adapter remain the separate shareable-destination mechanism and continue using replace

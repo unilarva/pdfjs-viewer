@@ -40,6 +40,8 @@ const forbiddenModelDependencies = new Set([
   "./document-progress-feedback.js",
   "./render-scheduler.js",
   "./viewer-ui-discovery.js",
+  "./viewer-navigation-controls.js",
+  "./viewer-control-state.js",
   "./zoom-gesture.js",
 ]);
 const forbiddenNavigationHostCapabilities = new Set([
