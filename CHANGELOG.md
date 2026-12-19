@@ -12,6 +12,7 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
   counter.
 - Preserve the exact destination when entering presentation mode during or immediately after a page
   jump, including jumps to the second page of a spread.
+- Preserve newer navigation when presentation exit restores the previous layout and zoom.
 
 ## 0.10.0
 

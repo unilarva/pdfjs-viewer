@@ -457,6 +457,153 @@ test("history publication remains safe when a state listener navigates reentrant
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(1);
 });
 
+test("history commits after movement and reentrant Back keeps Forward ARIA consistent", async ({
+  page,
+}) => {
+  const forward = page.locator("#primary .pdf-navigation-history-forward-btn");
+  await page.evaluate(() => {
+    const viewer = window.fixture.primary;
+    viewer.navigateToPage(2);
+    viewer.goBack();
+  });
+  await expect(forward).toBeEnabled();
+  const result = await forward.evaluate((button: HTMLButtonElement) => {
+    const viewer = window.fixture.primary;
+    const container = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    const before = container.scrollTop;
+    let moved = false;
+    let wentBack = false;
+    button.addEventListener(
+      "blur",
+      () => {
+        moved = container.scrollTop !== before;
+        wentBack = viewer.goBack();
+      },
+      { once: true },
+    );
+    // Simulate the synchronous blur some browsers dispatch when disabling a control.
+    const toggle = button.toggleAttribute;
+    button.toggleAttribute = function (name, force) {
+      const result = toggle.call(this, name, force);
+      if (name === "disabled" && result) this.dispatchEvent(new FocusEvent("blur"));
+      return result;
+    };
+    try {
+      viewer.navigateToPage(3);
+      return {
+        moved,
+        wentBack,
+        returned: container.scrollTop === before,
+        canGoForward: viewer.state.canGoForward,
+        disabled: button.disabled,
+        ariaDisabled: button.getAttribute("aria-disabled"),
+      };
+    } finally {
+      delete (button as Partial<HTMLButtonElement>).toggleAttribute;
+    }
+  });
+  expect(result).toEqual({
+    moved: true,
+    wentBack: true,
+    returned: true,
+    canGoForward: true,
+    disabled: false,
+    ariaDisabled: "false",
+  });
+  await expect(page.locator("#primary .pdf-page-number-input")).toHaveValue("1");
+});
+
+test("smooth page publication stops when disabling Next replaces the document", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const stalePages = await page.locator("#primary").evaluate(async root => {
+    const viewer = window.fixture.primary;
+    const next = root.querySelector<HTMLButtonElement>(".pdf-next-page-btn")!;
+    const container = root.querySelector<HTMLElement>(".pdf-container")!;
+    const oldDocumentId = viewer.documentId;
+    const stale: number[] = [];
+    let loading: ReturnType<typeof viewer.load> | undefined;
+    const capture = (event: Event) => {
+      if (viewer.state.status === "loading")
+        stale.push((event as CustomEvent<{ page: number }>).detail.page);
+    };
+    const toggle = next.toggleAttribute;
+    next.toggleAttribute = function (name, force) {
+      const result = toggle.call(this, name, force);
+      if (name === "disabled" && result && !loading) loading = viewer.load("/queue-fixture.pdf");
+      return result;
+    };
+    root.addEventListener("pdf:pagechange", capture);
+    try {
+      container.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+      await loading;
+      return viewer.documentId === oldDocumentId ? null : stale;
+    } finally {
+      delete (next as Partial<HTMLButtonElement>).toggleAttribute;
+      root.removeEventListener("pdf:pagechange", capture);
+    }
+  });
+  expect(stalePages).toEqual([]);
+});
+
+test("Back restores the exact second page of a spread", async ({ page }) => {
+  const input = page.locator("#primary .pdf-page-number-input");
+  await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    await viewer.load("/queue-fixture.pdf");
+    await viewer.setPageLayout("double");
+    viewer.navigateToPage(4);
+  });
+  await expect(input).toHaveValue("4");
+  await page.evaluate(() => window.fixture.primary.navigateToPage(7));
+  await expect(input).toHaveValue("7");
+  expect(await page.evaluate(() => window.fixture.primary.goBack())).toBe(true);
+  await expect(input).toHaveValue("4");
+});
+
+test("Back followed immediately by presentation entry preserves scroll offsets", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const container = page.locator("#primary .pdf-container");
+  const before = await container.evaluate(async element => {
+    Object.defineProperty(document, "fullscreenEnabled", { value: false });
+    const viewer = window.fixture.primary;
+    await viewer.load("/queue-fixture.pdf", { initialPage: 3 });
+    await viewer.setPageLayout("double");
+    viewer.zoomTo(2);
+    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+    const pageTop = element.scrollTop;
+    element.scrollTo(130, pageTop + 245);
+    return { top: element.scrollTop, left: element.scrollLeft, pageTop };
+  });
+  expect(before.left).toBe(130);
+  expect(before.top - before.pageTop).toBe(245);
+  await page.evaluate(() => window.fixture.primary.navigateToPage(7));
+  await expect(page.locator("#primary .pdf-page-number-input")).toHaveValue("7");
+  const result = await container.evaluate(async element => {
+    const viewer = window.fixture.primary;
+    const offsets = () => ({ top: element.scrollTop, left: element.scrollLeft });
+    const back = viewer.goBack();
+    const restored = offsets();
+    const entry = await viewer.enterPresentationMode();
+    const exit = await viewer.exitPresentationMode();
+    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+    return { back, restored, entry, exit, after: offsets() };
+  });
+  expect(result).toMatchObject({
+    back: true,
+    entry: { ok: true, presentationMode: true },
+    exit: { ok: true, presentationMode: false },
+  });
+  for (const axis of ["top", "left"] as const) {
+    // History restores PDF coordinates; WebKit can round the conversion by two pixels.
+    expect(Math.abs(result.restored[axis] - before[axis])).toBeLessThanOrEqual(2);
+    expect(Math.abs(result.after[axis] - result.restored[axis])).toBeLessThanOrEqual(1);
+  }
+});
+
 test("rapid smooth explicit navigation records the installed semantic destination", async ({
   page,
 }) => {
@@ -470,6 +617,67 @@ test("rapid smooth explicit navigation records the installed semantic destinatio
   expect(await page.evaluate(() => window.fixture.primary.goBack())).toBe(true);
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(1);
 });
+
+for (const reducedMotion of [false, true]) {
+  test(`a clamped ${reducedMotion ? "reduced-motion" : "instant"} jump publishes only the viewport page`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: reducedMotion ? "reduce" : "no-preference" });
+    await page.evaluate(async () => {
+      const { primary, pageSources } = window.fixture;
+      document.querySelector<HTMLElement>("#primary")!.style.height = "560px";
+      await primary.load({
+        type: "data",
+        data: pageSources.makePdf({
+          labels: ["First", "Second", "Third", "Short last page"],
+          pageCrops: { 4: [0, 0, 612, 200] },
+        }),
+      });
+      primary.zoomTo(0.5);
+    });
+    const root = page.locator("#primary");
+    await expect(root.locator('.pdf-page[data-page="4"]')).toHaveCSS("height", "100px");
+    await expect(root.locator(".pdf-page-number-input")).toHaveValue("1");
+
+    const arrival = await root.evaluate(async (element, reducedMotion) => {
+      const viewer = window.fixture.primary;
+      const container = element.querySelector<HTMLElement>(".pdf-container")!;
+      const pages: number[] = [];
+      element.addEventListener("pdf:pagechange", event => {
+        pages.push((event as CustomEvent<{ page: number }>).detail.page);
+      });
+      if (reducedMotion) {
+        container.focus({ preventScroll: true });
+        container.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }),
+        );
+      } else {
+        viewer.navigateToPage(4);
+      }
+      for (let frame = 0; frame < 3; frame++) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      }
+      if (reducedMotion) {
+        for (let step = 0; step < 3; step++) {
+          viewer.nextRow(true);
+          await new Promise(requestAnimationFrame);
+        }
+      }
+      const third = container.querySelector('.pdf-page[data-page="3"]')!.getBoundingClientRect();
+      const readingLine =
+        container.getBoundingClientRect().top + container.clientTop + container.clientHeight * 0.35;
+      return {
+        clamped:
+          Math.abs(container.scrollHeight - container.clientHeight - container.scrollTop) <= 1,
+        thirdAtReadingLine: third.top < readingLine && readingLine < third.bottom,
+        page: viewer.state.currentPage,
+        pages,
+      };
+    }, reducedMotion);
+    expect(arrival).toEqual({ clamped: true, thirdAtReadingLine: true, page: 3, pages: [3] });
+    await expect(root.locator(".pdf-page-number-input")).toHaveValue("3");
+  });
+}
 
 test("unavailable geometry preserves a history entry for a later retry", async ({ page }) => {
   await page.evaluate(() => window.fixture.primary.navigateToPage(2));
@@ -1315,6 +1523,481 @@ test("presentation transition owns resize reflow until its page is committed", a
   await expect.poll(() => page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(35);
   await page.evaluate(() => window.fixture.primary.exitPresentationMode());
 });
+
+for (const smooth of [false, true]) {
+  test(`presentation exit restores the spread without overwriting a newer ${smooth ? "smooth jump during fullscreen exit" : "instant jump followed by a non-scrolling pointerdown"}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: smooth ? "no-preference" : "reduce" });
+    const targetPage = smooth ? 40 : 29;
+    const container = page.locator("#primary .pdf-container");
+    const {
+      entry,
+      exit,
+      embeddedHeight,
+      navigatedWhileFullscreen,
+      renderedWhileFullscreen,
+      pointerdown,
+    } = await container.evaluate(
+      async (element, { smooth, targetPage }) => {
+        const viewer = window.fixture.primary;
+        const root = document.querySelector<HTMLElement>("#primary")!;
+        let owner: Element | null = null;
+        let navigatedWhileFullscreen = false;
+        let renderedWhileFullscreen = false;
+        let pointerdown: { jumped: boolean; scrolled: boolean } | null = null;
+        Object.defineProperty(document, "fullscreenEnabled", { value: true });
+        Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+        root.requestFullscreen = async () => {
+          owner = root;
+          root.style.height = "1080px";
+          document.dispatchEvent(new Event("fullscreenchange"));
+          window.dispatchEvent(new Event("resize"));
+        };
+        document.exitFullscreen = async () => {
+          // Issue the command after exit has started, but before fullscreen releases its geometry.
+          await Promise.resolve();
+          navigatedWhileFullscreen = document.fullscreenElement === root;
+          if (smooth) {
+            element.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+            const targetCanvas = `.pdf-page[data-page="${targetPage}"] canvas`;
+            renderedWhileFullscreen = await new Promise<boolean>(resolve => {
+              const observer = new MutationObserver(check);
+              const timer = setTimeout(() => finish(false), 4000);
+              function finish(rendered: boolean) {
+                observer.disconnect();
+                clearTimeout(timer);
+                resolve(rendered);
+              }
+              function check() {
+                if (element.querySelector(targetCanvas)) finish(owner === root);
+              }
+              observer.observe(element, { childList: true, subtree: true });
+              check();
+            });
+          } else {
+            const priorTop = element.scrollTop;
+            viewer.navigateToPage(targetPage);
+            // Let the browser apply the jump while fullscreen is still held open.
+            for (let frame = 0; frame < 2; frame++) {
+              await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+            }
+            const { scrollTop, scrollLeft } = element;
+            element.dispatchEvent(
+              new PointerEvent("pointerdown", {
+                bubbles: true,
+                pointerType: "mouse",
+                button: 2,
+                buttons: 2,
+                isPrimary: true,
+              }),
+            );
+            await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+            pointerdown = {
+              jumped: scrollTop !== priorTop,
+              scrolled: element.scrollTop !== scrollTop || element.scrollLeft !== scrollLeft,
+            };
+          }
+          owner = null;
+          root.style.height = "";
+          document.dispatchEvent(new Event("fullscreenchange"));
+          window.dispatchEvent(new Event("resize"));
+        };
+        await viewer.load("/queue-fixture.pdf", { initialPage: 9 });
+        await viewer.setPageLayout("double");
+        viewer.zoomTo(2);
+        const embeddedHeight = element.clientHeight;
+        const entry = await viewer.enterPresentationMode();
+        const exit = await viewer.exitPresentationMode();
+        return {
+          entry,
+          exit,
+          embeddedHeight,
+          navigatedWhileFullscreen,
+          renderedWhileFullscreen,
+          pointerdown,
+        };
+      },
+      { smooth, targetPage },
+    );
+
+    expect(entry).toMatchObject({ ok: true, presentationMode: true, fullscreen: true });
+    expect(navigatedWhileFullscreen).toBe(true);
+    if (smooth) expect(renderedWhileFullscreen).toBe(true);
+    if (!smooth) expect(pointerdown).toEqual({ jumped: true, scrolled: false });
+    expect(exit).toMatchObject({ ok: true, presentationMode: false, fullscreen: false });
+    await expect
+      .poll(() =>
+        container.evaluate((element, targetPage) => {
+          const { currentPage, pageLayout } = window.fixture.primary.state;
+          const target = element.querySelector(`.pdf-page[data-page="${targetPage}"]`)!;
+          const bounds = target.getBoundingClientRect();
+          const readingLine =
+            element.getBoundingClientRect().top + element.clientTop + element.clientHeight * 0.35;
+          return {
+            currentPage,
+            pageLayout,
+            height: element.clientHeight,
+            targetAtReadingLine: bounds.top <= readingLine && readingLine <= bounds.bottom,
+          };
+        }, targetPage),
+      )
+      .toEqual({
+        currentPage: targetPage,
+        pageLayout: "double",
+        height: embeddedHeight,
+        targetAtReadingLine: true,
+      });
+  });
+}
+
+/** Mock fullscreen ownership and optionally resize the viewer until exit. */
+async function mockPresentationFullscreen(root: Locator, fullscreenHeight = "") {
+  await root.evaluate((element: HTMLElement, height) => {
+    let owner: Element | null = null;
+    const embeddedHeight = element.style.height;
+    Object.defineProperty(document, "fullscreenEnabled", { value: true });
+    Object.defineProperty(document, "fullscreenElement", { get: () => owner });
+    element.requestFullscreen = async () => {
+      owner = element;
+      if (height) element.style.height = height;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    };
+    document.exitFullscreen = async () => {
+      owner = null;
+      element.style.height = embeddedHeight;
+      document.dispatchEvent(new Event("fullscreenchange"));
+      window.dispatchEvent(new Event("resize"));
+    };
+  }, fullscreenHeight);
+}
+
+for (const pan of [false, true]) {
+  test(`presentation exit preserves ${pan ? "a native pan before a same-row jump" : "the last page selected in a spread"}`, async ({
+    page,
+  }) => {
+    const root = page.locator("#primary");
+    await mockPresentationFullscreen(root);
+    const result = await root.locator(".pdf-container").evaluate(async (container, pan) => {
+      const viewer = window.fixture.primary;
+      await viewer.load("/queue-fixture.pdf", { initialPage: 9 });
+      await viewer.setPageLayout("double");
+      if (pan) viewer.zoomTo(2);
+      await viewer.enterPresentationMode();
+      const positionOnPage = () => {
+        const bounds = container
+          .querySelector('.pdf-page[data-page="29"]')!
+          .getBoundingClientRect();
+        const anchor =
+          container.getBoundingClientRect().left + container.clientLeft + container.clientWidth / 2;
+        return (anchor - bounds.left) / bounds.width;
+      };
+      let pannedPosition = 0;
+      const releaseFullscreen = document.exitFullscreen;
+      document.exitFullscreen = async () => {
+        await viewer.setPageLayout("double");
+        if (pan) viewer.zoomTo(2);
+        viewer.navigateToPage(29);
+        container.dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse", button: 2 }),
+        );
+        if (pan) {
+          container.scrollLeft = 120;
+          pannedPosition = positionOnPage();
+        }
+        viewer.navigateToPage(30);
+        await releaseFullscreen.call(document);
+      };
+      const exit = await viewer.exitPresentationMode();
+      return {
+        exit,
+        page: viewer.state.currentPage,
+        pannedPosition,
+        restoredPosition: pan ? positionOnPage() : 0,
+      };
+    }, pan);
+    expect(result.exit).toMatchObject({ ok: true });
+    if (pan) {
+      expect(result.pannedPosition).toBeGreaterThan(0);
+      expect(result.pannedPosition).toBeLessThan(1);
+      expect(result.restoredPosition).toBeCloseTo(result.pannedPosition, 2);
+    } else {
+      expect(result.page).toBe(30);
+    }
+  });
+}
+
+test("presentation exit cancels if its restored page listener closes the document", async ({
+  page,
+}) => {
+  const root = page.locator("#primary");
+  await mockPresentationFullscreen(root);
+  const result = await root.evaluate(async element => {
+    const viewer = window.fixture.primary;
+    await viewer.load("/queue-fixture.pdf", { initialPage: 9 });
+    await viewer.setPageLayout("double");
+    await viewer.enterPresentationMode();
+    const releaseFullscreen = document.exitFullscreen;
+    document.exitFullscreen = async () => {
+      viewer.navigateToPage(29);
+      await releaseFullscreen.call(document);
+    };
+    let closing: ReturnType<typeof viewer.close> | undefined;
+    let lateExitEvents = 0;
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    element.addEventListener(
+      "pdf:pagechange",
+      event => {
+        if ((event as CustomEvent<{ page: number }>).detail.page === 29 && !closing)
+          closing = viewer.close();
+      },
+      options,
+    );
+    element.addEventListener(
+      "pdf:presentationmodechange",
+      () => {
+        if (closing) lateExitEvents++;
+      },
+      options,
+    );
+    try {
+      const exit = await viewer.exitPresentationMode();
+      await closing;
+      return { exit, status: viewer.state.status, lateExitEvents };
+    } finally {
+      listeners.abort();
+    }
+  });
+  expect(result).toMatchObject({
+    exit: { ok: false, reason: "cancelled" },
+    status: "closed",
+    lateExitEvents: 0,
+  });
+});
+
+test("presentation exit preserves a newer jump while restoring spread geometry", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const root = page.locator("#primary");
+  await page.evaluate(async () => {
+    Object.defineProperty(document, "fullscreenEnabled", { value: false });
+    const viewer = window.fixture.primary;
+    await viewer.load("/queue-fixture.pdf");
+    await viewer.setPageLayout("double");
+    await viewer.enterPresentationMode();
+    viewer.navigateToPage(9);
+  });
+  const input = root.locator(".pdf-page-number-input");
+  await expect(input).toHaveValue("9");
+  const result = await page.evaluate(async () => {
+    const { primary: viewer, pageSources } = window.fixture;
+    const gate = pageSources.gatePageAcquisitions(9);
+    const exit = viewer.exitPresentationMode();
+    let waiting: boolean;
+    try {
+      waiting = await Promise.race([gate.entered.then(() => true), exit.then(() => false)]);
+      if (waiting) viewer.navigateToPage(29);
+    } finally {
+      gate.release();
+    }
+    return { waiting, exit: await exit, layout: viewer.state.pageLayout };
+  });
+  expect(result).toMatchObject({
+    waiting: true,
+    exit: { ok: true, presentationMode: false },
+    layout: "double",
+  });
+  await expect(input).toHaveValue("29");
+  await expect(root.locator('.pdf-page[data-page="29"]')).toBeInViewport();
+});
+
+test("presentation exit preserves spread offsets after a queued rotation", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const root = page.locator("#primary");
+  await mockPresentationFullscreen(root);
+  const result = await root.evaluate(async element => {
+    const viewer = window.fixture.primary;
+    const container = element.querySelector<HTMLElement>(".pdf-container")!;
+    const frames = async () => {
+      for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+    };
+    const offsets = () => ({ top: container.scrollTop, left: container.scrollLeft });
+    const leaveFullscreen = document.exitFullscreen;
+    document.exitFullscreen = async () => {
+      await frames();
+      await leaveFullscreen();
+    };
+
+    await viewer.setPageLayout("double");
+    await frames();
+    viewer.zoomTo(2);
+    container.scrollTo(130, 245);
+    await frames();
+    const before = offsets();
+    const entry = await viewer.enterPresentationMode();
+    await frames();
+    await viewer.rotateTo(90);
+    const rotated = viewer.state.rotation;
+    const exit = await viewer.exitPresentationMode();
+    await frames();
+    const { pageLayout, scale, rotation } = viewer.state;
+    return { before, entry, rotated, exit, after: offsets(), pageLayout, scale, rotation };
+  });
+
+  expect(result).toMatchObject({
+    before: { top: 245, left: 130 },
+    entry: { ok: true, fullscreen: true },
+    rotated: 90,
+    exit: { ok: true, presentationMode: false, fullscreen: false },
+    pageLayout: "double",
+    scale: 2,
+    rotation: 0,
+  });
+  expect(Math.abs(result.after.top - result.before.top)).toBeLessThanOrEqual(1);
+  expect(Math.abs(result.after.left - result.before.left)).toBeLessThanOrEqual(1);
+});
+
+test("presentation exit keeps a positioned PDF point through the fullscreen refit", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const root = page.locator("#primary");
+  await mockPresentationFullscreen(root, "1080px");
+  const result = await root.evaluate(async element => {
+    const viewer = window.fixture.primary;
+    const container = element.querySelector<HTMLElement>(".pdf-container")!;
+    const frames = async (count: number) => {
+      for (let frame = 0; frame < count; frame++) await new Promise(requestAnimationFrame);
+    };
+    await viewer.load("/queue-fixture.pdf");
+    await viewer.setPageLayout("double");
+    await frames(3);
+    const embeddedHeight = container.clientHeight;
+    const entry = await viewer.enterPresentationMode();
+    const fullscreenHeight = container.clientHeight;
+    const documentId = viewer.documentId;
+    if (documentId === null) throw new Error("Missing document for positioned navigation");
+    const goToPoint = () => viewer.navigateToPagePoint({ page: 9, x: 450, y: 600 }, documentId);
+    let point: Awaited<ReturnType<typeof goToPoint>> | undefined;
+    const leaveFullscreen = document.exitFullscreen;
+    document.exitFullscreen = async () => {
+      point = await goToPoint();
+      await leaveFullscreen();
+    };
+    const exit = await viewer.exitPresentationMode();
+    // Sample after the deferred fullscreen resize and its layout alignment have run.
+    await frames(15);
+    const { scrollTop, scrollLeft } = container;
+    const { currentPage, fitActive, pageLayout } = viewer.state;
+    const heightRestored = container.clientHeight === embeddedHeight;
+    // Replay from a different page so the reference jump is not a no-op.
+    viewer.navigateToPage(1);
+    await frames(3);
+    const replay = await goToPoint();
+    await frames(3);
+    return {
+      entry,
+      point,
+      exit,
+      viewportGrew: fullscreenHeight > embeddedHeight,
+      heightRestored,
+      currentPage,
+      fitActive,
+      pageLayout,
+      replay,
+      deltaTop: container.scrollTop - scrollTop,
+      deltaLeft: container.scrollLeft - scrollLeft,
+    };
+  });
+
+  expect(result).toMatchObject({
+    entry: { ok: true, fullscreen: true },
+    point: { ok: true, positioned: true },
+    exit: { ok: true, presentationMode: false, fullscreen: false },
+    viewportGrew: true,
+    heightRestored: true,
+    currentPage: 9,
+    fitActive: true,
+    pageLayout: "double",
+    replay: { ok: true, positioned: true },
+  });
+  expect(Math.abs(result.deltaTop)).toBeLessThanOrEqual(1);
+  expect(Math.abs(result.deltaLeft)).toBeLessThanOrEqual(1);
+});
+
+for (const smooth of [false, true]) {
+  test(`presentation exit never publishes a clamped short last page (${smooth ? "smooth" : "instant"} jump)`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: smooth ? "no-preference" : "reduce" });
+    const root = page.locator("#primary");
+    await root.evaluate((element: HTMLElement) => (element.style.height = "560px"));
+    await mockPresentationFullscreen(root);
+    await page.evaluate(async () => {
+      const { primary, pageSources } = window.fixture;
+      await primary.load({
+        type: "data",
+        data: pageSources.makePdf({
+          labels: ["First", "Second", "Third", "Short last page"],
+          pageCrops: { 4: [0, 0, 612, 200] },
+        }),
+      });
+      primary.zoomTo(0.5);
+    });
+    await expect(root.locator('.pdf-page[data-page="4"]')).toHaveCSS("height", "100px");
+    const result = await root.evaluate(async (element, smooth) => {
+      const viewer = window.fixture.primary;
+      const container = element.querySelector<HTMLElement>(".pdf-container")!;
+      const entry = await viewer.enterPresentationMode();
+      const pages: number[] = [];
+      const statePages: number[] = [];
+      element.addEventListener("pdf:pagechange", event => {
+        pages.push((event as CustomEvent<{ page: number }>).detail.page);
+      });
+      element.addEventListener("pdf:statechange", () => statePages.push(viewer.state.currentPage));
+      const leaveFullscreen = document.exitFullscreen;
+      document.exitFullscreen = async () => {
+        await Promise.resolve();
+        if (smooth)
+          container.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+        else viewer.navigateToPage(4);
+        for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+        await leaveFullscreen();
+      };
+      const exit = await viewer.exitPresentationMode();
+      const exitPage = viewer.state.currentPage;
+      for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+      const third = container.querySelector('.pdf-page[data-page="3"]')!.getBoundingClientRect();
+      const readingLine =
+        container.getBoundingClientRect().top + container.clientTop + container.clientHeight * 0.35;
+      return {
+        entry,
+        exit,
+        exitPage,
+        currentPage: viewer.state.currentPage,
+        pages,
+        statePages,
+        clamped:
+          Math.abs(container.scrollHeight - container.clientHeight - container.scrollTop) <= 1,
+        thirdAtReadingLine: third.top < readingLine && readingLine < third.bottom,
+      };
+    }, smooth);
+
+    expect(result).toMatchObject({
+      entry: { ok: true, fullscreen: true },
+      exit: { ok: true, presentationMode: false, fullscreen: false },
+      exitPage: 3,
+      currentPage: 3,
+      clamped: true,
+      thirdAtReadingLine: true,
+    });
+    expect(result.pages).toContain(3);
+    expect(result.pages).not.toContain(4);
+    expect(result.statePages).not.toContain(4);
+  });
+}
 
 test("leading page gutter is manually reachable while initial and page-one navigation align the page top", async ({
   page,

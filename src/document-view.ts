@@ -778,6 +778,7 @@ export class DocumentView {
       rotation?: PageRotation;
       refit: boolean;
       keepPage?: number | null;
+      resize?: boolean;
     }>,
   ): DocumentViewTransactionResult {
     const pageLayout = input.pageLayout ?? this.#pageLayout;
@@ -789,6 +790,11 @@ export class DocumentView {
     if (!pageLayoutChanged && !fitModeChanged && !rotationChanged && !input.refit)
       return this.#unchanged();
     const keepPage = input.keepPage ?? this.pageAtViewportReadingPosition();
+    const previousLayout = this.#layout.renderedLayoutKind();
+    const point = input.resize ? this.#navigationPoint : null;
+    const retainPoint =
+      point && point.top === this.#container.scrollTop && point.left === this.#container.scrollLeft;
+    if (input.resize && !retainPoint) this.clearNavigationPoint();
     const previousScale = this.#scale;
     this.#pageLayout = pageLayout;
     this.#fitMode = fitMode;
@@ -814,16 +820,30 @@ export class DocumentView {
       this.#text.resumeAfterZoom(this.#scale);
     }
     this.#markFitApplied(keepPage);
+    const scaleChanged = !this.scalesEqual(previousScale, this.#scale);
+    const position =
+      retainPoint && this.documentPointScrollPosition(point.page, point.yRatio, point.xRatio);
+    if (position) {
+      this.#container.scrollTo({
+        top: position.top,
+        left: position.left ?? undefined,
+        behavior: "instant",
+      });
+      this.preserveNavigationPoint(point.page, point.xRatio, point.yRatio);
+    }
     return this.#committed(
       {
-        scaleChanged: !this.scalesEqual(previousScale, this.#scale),
+        scaleChanged,
         fitChanged: input.refit || pageLayoutChanged,
         fitModeChanged,
         rotationChanged,
         pageLayoutChanged,
         topologyChanged: pageLayoutChanged || rotationChanged || this.#pageLayout === "auto",
       },
-      keepPage,
+      position ||
+        (input.resize && !scaleChanged && previousLayout === this.#layout.renderedLayoutKind())
+        ? null
+        : keepPage,
     );
   }
 
@@ -1283,7 +1303,10 @@ export class DocumentView {
     const row = this.#layout.rowIndexForPage(pageNo);
     if (row == null) return null;
     this.measureRows();
-    return this.#layout.rowTops[row] ?? null;
+    const top = this.#layout.rowTops[row];
+    return top == null
+      ? null
+      : Math.min(top, Math.max(0, this.#container.scrollHeight - this.#container.clientHeight));
   }
 
   /** Resolves the exact clamped scroll target for a normalized displayed page point. */

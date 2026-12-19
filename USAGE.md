@@ -1112,7 +1112,8 @@ Intentional navigation changes the authoritative presentation page; fullscreen r
 layout measurements do not. Exiting restores the original layout, fit, rotation, and explicit zoom
 around the page reached in presentation. If that page did not change, exit restores the captured
 scroll offsets when the geometry still matches, or the captured page-relative reading position if it
-does not.
+does not. A navigation command that moves the document while exit is pending takes precedence over
+that reading position; the ordinary layout and zoom are still restored.
 
 Swipe or make a quick vertical primary-mouse fling up/down, or tap/click the lower/upper viewport
 third, to move silently to the next/previous page.
