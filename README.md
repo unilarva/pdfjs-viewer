@@ -32,14 +32,14 @@ the package's default theme.
   TrueType text visually consistent across zoom levels.
 - **Find and follow content:** search with configurable case and diacritic matching, filtered
   outlines, thumbnails, internal links, optional URL-hash navigation, and cross-page text
-  selection that survives view changes.
+  selection that survives view changes. Search and selection use [PDF text, not OCR](./USAGE.md#document-features).
 - **Application-owned extensions:** attach [interactive DOM controls to PDF coordinates](./USAGE.md#page-anchored-dom-overlays)
   or [replace displayed pages](./USAGE.md#read-only-display-page-sources) with pages from other
   PDFs, including text and links, without modifying the original PDF or its downloads.
   Replacement printing is an explicit [opt-in](./USAGE.md#printing-display-replacements).
 - **Rich PDF content:** read-only annotations and popups, attachments, document metadata,
-  optional-content layers, interactive AcroForms and pure XFA forms, and filled-PDF export
-  for supported values. PDF JavaScript is never executed.
+  optional-content layers, and interactive AcroForms and pure XFA forms. Keeping edits requires
+  [explicit filled-PDF export](./USAGE.md#saving-filled-forms). PDF JavaScript is never executed.
 - **Present and print:** discrete-page presentation, browser fullscreen, and progressive
   [Screen Wake Lock](./USAGE.md#screen-wake-lock); controlled printing with page ranges,
   paper sizes, two-page sheets, and DPI settings on supported environments, plus browser-source

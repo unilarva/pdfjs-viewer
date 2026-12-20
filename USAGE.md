@@ -726,7 +726,8 @@ disabling annotation links, markup, and interactive forms skips their presentati
 `forms.xfa` prevents XFA form presentation. `internalDestinations` and `externalUrls`
 independently control PDF-link destinations.
 Read-only markup includes notes/comments, highlight/underline/strikeout/squiggle, stamps, free
-text, ink, popups, and page-local files. Navigation-only named actions, OCG actions, and local
+text, ink, popups, and page-local files. The viewer does not create, edit, or delete markup
+annotations. Navigation-only named actions, OCG actions, and local
 files use package-owned adapters. Print, SaveAs, submit/network, rich-media, and scripting actions
 are always filtered before rendering; ResetForm is exposed through `resetForms()` instead of PDF actions.
 Text selection uses native browser/PDF.js ranges and mobile handles, with a package-painted
@@ -746,6 +747,11 @@ selection. A primary-mouse drag beginning on PDF text selects text; a drag begin
 paper, a canvas, or a page gap continues to drag-scroll and may fling the document. Search remains
 open and independently highlighted while selecting. Mode and its selection reset on replacement,
 `close()`, and `destroy()`.
+
+Document search and text selection use text that PDF.js extracts from the PDF. The viewer does
+not perform OCR, so text visible only in an image cannot be found or selected. For example, to
+make an image-only scan searchable, run OCR outside the viewer and load the resulting PDF with a
+searchable text layer instead of the original scan.
 
 Search indexing and outline loading are demand-driven by default. Opening the generated or
 custom search panel starts the text index, and entering a query also starts it as a fallback.
@@ -1370,20 +1376,38 @@ if (layers.ok) {
   await viewer.setLayerVisibility([{ id: "optional-content-id", visible: false }]);
   await viewer.resetLayers();
 }
-
-if (viewer.state.formDirty) {
-  const documentData = await viewer.getDocumentData({ document: "with-form-values" });
-  if (documentData.ok) consumePdfBytes(documentData.data);
-  await viewer.download({ document: "with-form-values" });
-  await viewer.resetForms();
-}
 ```
 
 Layer mutations additionally return `reason: "unknown-layer"` with all unknown IDs and reject
 the whole operation. Successful changes increment `revision` and preserve PDF radio-button
-group semantics. See [Document queries](#document-queries) for shared query-result contracts,
-[Document features](#document-features) for layer/form capabilities, and
-[Behavior and features](#behavior-and-features) for filled-document export and reset semantics.
+group semantics. See [Document queries](#document-queries) for shared query-result contracts and
+[Document features](#document-features) for layer/form capabilities.
+
+### Saving filled forms
+
+Supported form edits stay with the open document. The viewer does not save drafts automatically
+or carry unsaved edits over to another load. In the default UI, choose **Save filled PDF** and
+confirm the filled file has downloaded before replacing or closing the document. **Download
+original PDF** does not include edits made in the viewer.
+
+For example, a host's save-and-open action can await storage before opening the next PDF. In this
+example, `storeFilledPdf` is supplied by the host and rejects if storage fails. Keep form edits and
+other document changes paused while the action runs.
+
+```ts
+async function saveAndOpen(nextPdf: PdfjsViewerSource) {
+  if (viewer.state.formDirty) {
+    const filled = await viewer.getDocumentData({ document: "with-form-values" });
+    if (!filled.ok) throw new Error(`Could not export the filled PDF: ${filled.reason}`);
+    await storeFilledPdf(filled.data);
+  }
+  return viewer.load(nextPdf);
+}
+```
+
+To reopen the saved values, load the stored PDF instead of the original. See the document data
+and downloads notes under [Behavior and features](#behavior-and-features) for export and reset
+semantics.
 
 ### Precise Layer Page Dependencies
 

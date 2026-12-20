@@ -347,7 +347,8 @@ Links receive `.pdf-annotation-link`; form controls receive `.pdf-form-control`;
 receive `.pdf-annotation-markup`, `.pdf-annotation-popup-trigger`, `.pdf-annotation-popup`, and
 `.pdf-annotation-file-attachment`. Other descendant classes and nesting are not public hooks.
 
-The layer presents internal/external links, navigation-only named actions, text notes, highlights,
+The layer presents existing markup; it does not let users create, edit, or delete annotations.
+It presents internal/external links, navigation-only named actions, text notes, highlights,
 underline/strikeout/squiggle, stamps, free text, ink, popups, and page-local files. Raster
 appearances remain part of the page render; annotation DOM supplies interaction and fallback
 content. External anchors use `target="_blank" rel="noreferrer noopener"`; destinations and named
