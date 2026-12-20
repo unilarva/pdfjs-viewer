@@ -37,6 +37,80 @@ test.beforeAll(async () => {
   fixture = result.outputFiles[0].text;
 });
 
+async function openDestroyFixture(page: import("@playwright/test").Page) {
+  await page.route("**/destroy-fixture.js", route =>
+    route.fulfill({ contentType: "text/javascript", body: fixture }),
+  );
+  await page.route("**/destroy-test", route =>
+    route.fulfill({
+      contentType: "text/html",
+      body: '<html><body><div id="viewer" style="height:700px"></div><script type="module" src="/destroy-fixture.js"></script></body></html>',
+    }),
+  );
+  await page.goto("/destroy-test");
+  await page.waitForFunction(() => !!window.createDestroyLifecycle);
+}
+
+const releasedInfrastructure = {
+  keyListeners: 0,
+  keyboardReleased: true,
+  workerPortRestored: true,
+  terminations: 0,
+  callerMarkupPreserved: true,
+  rootMarkerRemoved: true,
+};
+
+for (const [failure, resize, mutation] of [
+  ["registration", 0, 0],
+  ["resize", 1, 0],
+  ["mutation", 1, 1],
+  ["attached", 1, 1],
+] as const) {
+  test(`construction rolls back infrastructure after ${failure} failure`, async ({ page }) => {
+    await openDestroyFixture(page);
+    expect(
+      await page.evaluate(failure => window.checkViewerInfrastructure(failure), failure),
+    ).toEqual({
+      originalError: true,
+      rolledBack: { ...releasedInfrastructure, disconnects: { resize, mutation } },
+      peerHandledShortcut: null,
+      retryStatus: "closed",
+      released: {
+        ...releasedInfrastructure,
+        disconnects: { resize: resize + 1, mutation: mutation + 1 },
+      },
+    });
+  });
+}
+
+test("failed construction preserves the active peer's global keyboard route", async ({ page }) => {
+  await openDestroyFixture(page);
+  expect(
+    await page.evaluate(() => window.checkViewerInfrastructure("mutation", true)),
+  ).toMatchObject({
+    originalError: true,
+    rolledBack: { disconnects: { resize: 1, mutation: 1 }, keyListeners: 1 },
+    peerHandledShortcut: true,
+    released: releasedInfrastructure,
+  });
+});
+
+test("repeated destroy preserves the peer viewer and host-owned worker", async ({ page }) => {
+  await openDestroyFixture(page);
+  expect(await page.evaluate(() => window.checkViewerInfrastructure(null))).toEqual({
+    peerSurvived: {
+      disconnects: { resize: 1, mutation: 1 },
+      keyListeners: 1,
+      keyboardActive: true,
+      workerPortBound: true,
+      runtimeStillAttached: true,
+      status: "closed",
+    },
+    released: { ...releasedInfrastructure, disconnects: { resize: 2, mutation: 2 } },
+    status: "destroyed",
+  });
+});
+
 for (const failure of [false, true]) {
   test(`last source ${failure ? "rejection" : "retired document"} is collectible while its resolver stays alive`, async ({
     page,
@@ -77,17 +151,7 @@ for (const mode of ["ordinary", "pending-read", "cleanup-failure", "task-failure
   test(`destroy physically releases canonical task and runtime worker: ${mode}`, async ({
     page,
   }) => {
-    await page.route("**/destroy-fixture.js", route =>
-      route.fulfill({ contentType: "text/javascript", body: fixture }),
-    );
-    await page.route("**/destroy-test", route =>
-      route.fulfill({
-        contentType: "text/html",
-        body: '<html><body><div id="viewer" style="height:700px"></div><script type="module" src="/destroy-fixture.js"></script></body></html>',
-      }),
-    );
-    await page.goto("/destroy-test");
-    await page.waitForFunction(() => !!window.createDestroyLifecycle);
+    await openDestroyFixture(page);
     await page.evaluate(async mode => {
       window.destroyLifecycle = await window.createDestroyLifecycle({
         holdRead: mode === "pending-read",

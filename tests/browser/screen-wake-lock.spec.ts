@@ -20,7 +20,7 @@ type WakeLockMock = {
   deferred: boolean;
   rejected: boolean;
   visible(value: boolean): void;
-  fullscreen(element: Element | null): void;
+  fullscreen(element: Element | null, notify?: boolean): void;
   fullscreenDenied: boolean;
 };
 
@@ -56,9 +56,9 @@ function installWakeLockMock(): void {
       visible = value;
       document.dispatchEvent(new Event("visibilitychange"));
     },
-    fullscreen(element) {
+    fullscreen(element, notify = true) {
       fullscreen = element;
-      document.dispatchEvent(new Event("fullscreenchange"));
+      if (notify) document.dispatchEvent(new Event("fullscreenchange"));
     },
   };
   window.wakeLockMock = mock;
@@ -344,6 +344,42 @@ test("always survives close and replacement; destroy releases and rejects later 
       }
     }),
   ).toBe(true);
+});
+
+test("destroy exits fullscreen silently and releases a late presentation wake lock", async ({
+  page,
+}) => {
+  expect(
+    await page.evaluate(async () => {
+      const { primary: viewer } = window.fixture;
+      const mock = window.wakeLockMock;
+      const root = document.querySelector("#primary")!;
+      mock.deferred = true;
+      mock.fullscreenDenied = true;
+      const entered = await viewer.enterPresentationMode();
+      // Browser ownership can change before it delivers fullscreenchange.
+      mock.fullscreen(root, false);
+      let fullscreenEvents = 0;
+      root.addEventListener("pdf:fullscreenchange", () => fullscreenEvents++);
+      viewer.destroy();
+      viewer.destroy();
+      mock.pending.splice(0).forEach(grant => grant());
+      await Promise.resolve();
+      return {
+        entered: entered.ok,
+        status: viewer.state.status,
+        fullscreenReleased: document.fullscreenElement === null,
+        fullscreenEvents,
+        releases: mock.sentinels.map(sentinel => sentinel.releaseCalls),
+      };
+    }),
+  ).toEqual({
+    entered: true,
+    status: "destroyed",
+    fullscreenReleased: true,
+    fullscreenEvents: 0,
+    releases: [1],
+  });
 });
 
 test("embedded presentation works with fullscreen disabled and follows its owning iframe document", async ({

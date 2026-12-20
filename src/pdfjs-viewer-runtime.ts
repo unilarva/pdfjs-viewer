@@ -195,7 +195,7 @@ class GlobalKeyboardRouter {
   readonly #release: () => void;
   #registrations = new Map<PdfjsViewerRuntime, Set<RuntimeViewerRegistration>>();
   #active: { runtime: PdfjsViewerRuntime; registration: RuntimeViewerRegistration } | null = null;
-  #installed = false;
+  #listenerState: "idle" | "installing" | "installed" = "idle";
 
   constructor(ownerWindow: Window, release: () => void) {
     this.#ownerWindow = ownerWindow;
@@ -203,13 +203,27 @@ class GlobalKeyboardRouter {
   }
 
   public register(runtime: PdfjsViewerRuntime, registration: RuntimeViewerRegistration): void {
+    // A host listener wrapper can reenter before the first installation commits.
+    if (this.#listenerState === "installing")
+      throw new Error("PdfjsViewerRuntime: global keyboard listener installation is in progress");
+    if (this.#listenerState === "idle") {
+      this.#listenerState = "installing";
+      try {
+        this.#ownerWindow.addEventListener("keydown", this.#handleKeydown);
+      } catch (error) {
+        // Undo even a partial listener install before publishing the registration.
+        this.#listenerState = "idle";
+        this.#release();
+        try {
+          this.#ownerWindow.removeEventListener("keydown", this.#handleKeydown);
+        } catch {}
+        throw error;
+      }
+      this.#listenerState = "installed";
+    }
     let registrations = this.#registrations.get(runtime);
     if (!registrations) this.#registrations.set(runtime, (registrations = new Set()));
     registrations.add(registration);
-    if (!this.#installed) {
-      this.#ownerWindow.addEventListener("keydown", this.#handleKeydown);
-      this.#installed = true;
-    }
   }
 
   public unregister(runtime: PdfjsViewerRuntime, registration: RuntimeViewerRegistration): void {
@@ -240,10 +254,11 @@ class GlobalKeyboardRouter {
   };
 
   #removeHandlerIfEmpty(): void {
-    if (!this.#installed || this.#registrations.size) return;
-    this.#ownerWindow.removeEventListener("keydown", this.#handleKeydown);
-    this.#installed = false;
+    if (this.#listenerState !== "installed" || this.#registrations.size) return;
+    this.#listenerState = "idle";
+    // Reentrant registration must install a new handler, not inherit this retiring one.
     this.#release();
+    this.#ownerWindow.removeEventListener("keydown", this.#handleKeydown);
   }
 }
 
@@ -252,9 +267,10 @@ const globalKeyboardRouters = new WeakMap<Window, GlobalKeyboardRouter>();
 function keyboardRouterFor(ownerWindow: Window): GlobalKeyboardRouter {
   const existing = globalKeyboardRouters.get(ownerWindow);
   if (existing) return existing;
-  const router = new GlobalKeyboardRouter(ownerWindow, () =>
-    globalKeyboardRouters.delete(ownerWindow),
-  );
+  const router = new GlobalKeyboardRouter(ownerWindow, () => {
+    if (globalKeyboardRouters.get(ownerWindow) === router)
+      globalKeyboardRouters.delete(ownerWindow);
+  });
   globalKeyboardRouters.set(ownerWindow, router);
   return router;
 }
@@ -389,12 +405,20 @@ export class PdfjsViewerRuntime {
   #register(registration: RuntimeViewerRegistration): void {
     this.#assertViewerIdAvailable(registration.viewerId, registration.ownerWindow);
     this.#registrations.add(registration);
-    keyboardRouterFor(registration.ownerWindow).register(this, registration);
+    try {
+      keyboardRouterFor(registration.ownerWindow).register(this, registration);
+    } catch (error) {
+      this.#registrations.delete(registration);
+      throw error;
+    }
   }
 
   #unregister(registration: RuntimeViewerRegistration): void {
-    this.#registrations.delete(registration);
-    keyboardRouterFor(registration.ownerWindow).unregister(this, registration);
+    if (!this.#registrations.delete(registration)) return;
+    const { ownerWindow, viewerId } = registration;
+    if (this.#activeViewerIds.get(ownerWindow) === viewerId)
+      this.#activeViewerIds.delete(ownerWindow);
+    globalKeyboardRouters.get(ownerWindow)?.unregister(this, registration);
   }
 
   #activateViewer(viewerId: string, ownerWindow: Window): void {

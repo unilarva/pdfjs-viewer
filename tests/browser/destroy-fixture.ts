@@ -6,6 +6,9 @@ import { PdfjsViewer, PdfjsViewerRuntime } from "../../src/index";
 import { makeSyntheticPdf } from "./synthetic-pdf";
 import { DocumentPageSources } from "../../src/document-page-sources";
 import { DocumentPageUsage } from "../../src/document-page-usage";
+import { getPdfjsViewerRuntimeAccess } from "../../src/pdfjs-viewer-runtime";
+
+type ConstructionFailure = "registration" | "resize" | "mutation" | "attached";
 
 declare global {
   interface Window {
@@ -13,6 +16,7 @@ declare global {
     createDestroyLifecycle: typeof createDestroyLifecycle;
     createSourceQueueLifetime: typeof createSourceQueueLifetime;
     sourceQueueLifetime: ReturnType<typeof createSourceQueueLifetime>;
+    checkViewerInfrastructure: typeof checkViewerInfrastructure;
   }
 }
 
@@ -122,6 +126,167 @@ async function createDestroyLifecycle(options: {
 }
 
 window.createDestroyLifecycle = createDestroyLifecycle;
+
+/** Injects setup failures at real browser/runtime boundaries, without facade test hooks. */
+function checkViewerInfrastructure(failure: ConstructionFailure | null, withPeer = false) {
+  const injected = new Error(`Injected ${failure} failure`);
+  const worker = new Worker("/pdf.worker.min.mjs", { type: "module" });
+  const terminate = worker.terminate.bind(worker);
+  let terminations = 0;
+  worker.terminate = () => {
+    terminations++;
+    terminate();
+  };
+  const previousPort = PDFJS.GlobalWorkerOptions.workerPort;
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(window, "navigator")!;
+  let failNavigator = false;
+  const runtime = new PdfjsViewerRuntime({
+    pdfjs: PDFJS,
+    workerPort: worker,
+    logger: ({ event }) => {
+      if (event === "worker-created" && failure === "attached") failNavigator = true;
+    },
+  });
+  const access = getPdfjsViewerRuntimeAccess(runtime);
+  const rootEl = document.createElement("div");
+  const callerChild = rootEl.appendChild(document.createElement("span"));
+  document.body.append(rootEl);
+
+  const keyListeners = new Set<EventListenerOrEventListenerObject | null>();
+  const addEventListener = window.addEventListener;
+  const removeEventListener = window.removeEventListener;
+  const NativeResizeObserver = ResizeObserver;
+  const NativeMutationObserver = MutationObserver;
+  const disconnects = { resize: 0, mutation: 0 };
+  let inject = false;
+  window.addEventListener = (
+    ...[type, listener, options]: Parameters<Window["addEventListener"]>
+  ) => {
+    addEventListener.call(window, type, listener, options);
+    if (type !== "keydown") return;
+    keyListeners.add(listener);
+    if (inject && failure === "registration") throw injected;
+  };
+  window.removeEventListener = (
+    ...[type, listener, options]: Parameters<Window["removeEventListener"]>
+  ) => {
+    removeEventListener.call(window, type, listener, options);
+    if (type === "keydown") keyListeners.delete(listener);
+  };
+  window.ResizeObserver = class extends NativeResizeObserver {
+    #observesContainer = false;
+
+    override observe(target: Element, options?: ResizeObserverOptions) {
+      this.#observesContainer ||= target.matches(".pdf-container");
+      super.observe(target, options);
+      if (this.#observesContainer && inject && failure === "resize") throw injected;
+    }
+    override disconnect() {
+      if (this.#observesContainer) disconnects.resize++;
+      super.disconnect();
+    }
+  };
+  window.MutationObserver = class extends NativeMutationObserver {
+    override observe(target: Node, options?: MutationObserverInit) {
+      super.observe(target, options);
+      if (inject && failure === "mutation") throw injected;
+    }
+    override disconnect() {
+      disconnects.mutation++;
+      super.disconnect();
+      if (inject && failure === "mutation") throw new Error("Injected disconnect failure");
+    }
+  };
+  Object.defineProperty(window, "navigator", {
+    ...navigatorDescriptor,
+    get() {
+      if (inject && failNavigator) throw injected;
+      return navigatorDescriptor.get!.call(window);
+    },
+  });
+
+  const options = {
+    rootEl,
+    runtime,
+    viewerId: "tracked",
+    ui: "default",
+    keyboard: { scope: "global" },
+    features: { screenWakeLock: true },
+  } as const;
+  const createPeer = () =>
+    new PdfjsViewer({
+      ...options,
+      rootEl: document.body.appendChild(document.createElement("div")),
+      viewerId: "peer",
+    });
+  const snapshot = () => ({
+    disconnects: { ...disconnects },
+    keyListeners: keyListeners.size,
+    keyboardReleased: access.isActiveViewer("unused-id", window),
+    workerPortRestored: PDFJS.GlobalWorkerOptions.workerPort === previousPort,
+    terminations,
+    callerMarkupPreserved:
+      rootEl.isConnected && rootEl.childNodes.length === 1 && rootEl.firstChild === callerChild,
+    rootMarkerRemoved: !rootEl.hasAttribute("data-pdfjs-viewer-root"),
+  });
+
+  try {
+    if (failure) {
+      const peer = withPeer ? createPeer() : null;
+      inject = true;
+      let originalError = false;
+      try {
+        new PdfjsViewer(options);
+      } catch (error) {
+        originalError = error === injected;
+      }
+      const rolledBack = snapshot();
+      const peerHandledShortcut = peer
+        ? !window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "f", ctrlKey: true, cancelable: true }),
+          )
+        : null;
+      inject = false;
+      peer?.destroy();
+      const retry = new PdfjsViewer(options);
+      const retryStatus = retry.state.status;
+      retry.destroy();
+      runtime.destroy();
+      return { originalError, rolledBack, peerHandledShortcut, retryStatus, released: snapshot() };
+    }
+
+    const viewer = new PdfjsViewer(options);
+    const peer = createPeer();
+    viewer.destroy();
+    viewer.destroy();
+    let runtimeStillAttached = false;
+    try {
+      runtime.destroy();
+    } catch (error) {
+      runtimeStillAttached = /while 1 viewer is attached/.test(String(error));
+    }
+    const peerSurvived = {
+      disconnects: { ...disconnects },
+      keyListeners: keyListeners.size,
+      keyboardActive: !access.isActiveViewer("tracked", window),
+      workerPortBound: PDFJS.GlobalWorkerOptions.workerPort === worker,
+      runtimeStillAttached,
+      status: peer.state.status,
+    };
+    peer.destroy();
+    runtime.destroy();
+    return { peerSurvived, released: snapshot(), status: viewer.state.status };
+  } finally {
+    window.addEventListener = addEventListener;
+    window.removeEventListener = removeEventListener;
+    window.ResizeObserver = NativeResizeObserver;
+    window.MutationObserver = NativeMutationObserver;
+    Object.defineProperty(window, "navigator", navigatorDescriptor);
+    terminate();
+  }
+}
+
+window.checkViewerInfrastructure = checkViewerInfrastructure;
 
 /** Keeps the resolver alive while weakly observing its last retired result or rejected error. */
 function createSourceQueueLifetime(failure = false) {

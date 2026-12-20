@@ -24,6 +24,69 @@ function pdfjsGlobals(
   } as unknown as PdfjsViewerPdfjsModule;
 }
 
+test("global keyboard listener installation reserves the ID and rolls back on reentrant failure", () => {
+  const runtime = new PdfjsViewerRuntime({ pdfjs: pdfjsGlobals("", null), workerPort: worker() });
+  const access = getPdfjsViewerRuntimeAccess(runtime);
+  const target = new EventTarget();
+  const ownerWindow = target as unknown as Window;
+  let handled = 0;
+  const registration = { ownerWindow, viewerId: "outer", handleKeyboardEvent: () => handled++ };
+  const peer = { ...registration, viewerId: "peer" };
+  const injected = new Error("listener installation failed");
+  const nativeAdd = target.addEventListener;
+  target.addEventListener = (type, listener, options) => {
+    nativeAdd.call(target, type, listener, options);
+    assert.throws(() => access.register({ ...registration }), /already registered/);
+    assert.throws(() => access.register(peer), /installation is in progress/);
+    throw injected;
+  };
+  assert.throws(
+    () => access.register(registration),
+    error => error === injected,
+  );
+  target.addEventListener = nativeAdd;
+
+  access.register(registration);
+  access.register(peer);
+  access.activateViewer(peer.viewerId, ownerWindow);
+  target.dispatchEvent(new Event("keydown"));
+  assert.equal(handled, 1);
+  access.unregister(registration);
+  access.unregister(peer);
+  target.dispatchEvent(new Event("keydown"));
+  assert.equal(handled, 1);
+  runtime.destroy();
+});
+
+test("registration reentered during final keyboard listener removal gets a fresh router", () => {
+  const runtime = new PdfjsViewerRuntime({ pdfjs: pdfjsGlobals("", null), workerPort: worker() });
+  const access = getPdfjsViewerRuntimeAccess(runtime);
+  const target = new EventTarget();
+  const ownerWindow = target as unknown as Window;
+  let handled = 0;
+  const first = { ownerWindow, viewerId: "viewer", handleKeyboardEvent: () => assert.fail() };
+  const replacement = { ...first, handleKeyboardEvent: () => handled++ };
+  access.register(first);
+  access.activateViewer(first.viewerId, ownerWindow);
+
+  const nativeRemove = target.removeEventListener;
+  target.removeEventListener = (type, listener, options) => {
+    nativeRemove.call(target, type, listener, options);
+    access.register(replacement);
+    access.activateViewer(replacement.viewerId, ownerWindow);
+  };
+  access.unregister(first);
+  target.removeEventListener = nativeRemove;
+
+  access.unregister(first);
+  target.dispatchEvent(new Event("keydown"));
+  assert.equal(handled, 1);
+  access.unregister(replacement);
+  target.dispatchEvent(new Event("keydown"));
+  assert.equal(handled, 1);
+  runtime.destroy();
+});
+
 test("worker lease preserves external mutations across compatible claims and final release", () => {
   const previousPort = worker();
   const installedPort = worker();

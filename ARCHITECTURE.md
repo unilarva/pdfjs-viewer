@@ -579,11 +579,16 @@ render-operation lifetime:
 
 1. **Viewer lifetime** starts at construction and ends at `destroy()`. It owns permanent
    UI, listeners/observers, runtime registration, and viewer-scoped callbacks. Construction
-   first completes validation and duplicate-ID/runtime preflight without mutation, then tracks
-   each setup acquisition transactionally. Failure removes only package-owned UI/markers,
-   cancels installed listeners, disconnects observers, releases initialized owners once,
-   unregisters keyboard ownership, and detaches only a claimed runtime. Construction is always
-   document-free and produces the same `closed` state as `close()`.
+   first completes validation and duplicate-ID/runtime preflight without mutation. Permanent
+   releases are registered with the viewer `LifecycleScope` where the resources are acquired.
+   Scope cancellation invalidates callbacks before disconnecting observers, unregistering exact
+   keyboard ownership, and detaching a successfully attached runtime. Wake lock and fullscreen
+   stop earlier so mode callbacks cannot run during document teardown. Normal destruction then
+   invalidates the live document before cancelling the viewer scope; failed construction instead
+   cancels the initial document scope and cleans up only initialized owners. Generated UI and owned
+   markers are removed after the initialized view has been reset. Construction is always
+   document-free and produces the same `closed` state as `close()`; close and replacement do not
+   cancel the viewer scope.
 2. **Load request** begins only through explicit `load()`, uses a monotonically changing request
    identity, and owns one exactly-once public result. The latest request wins; an older load cannot
    publish a proxy, state, or error into its successor and settles as cancelled with a precise cause.

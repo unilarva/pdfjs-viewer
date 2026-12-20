@@ -373,7 +373,6 @@ export class PdfjsViewer {
   #loadAbort: AbortController | null = null;
   #loadingTask: ReturnType<typeof PDFJS.getDocument> | null = null;
   #activeLoadAttempt: LoadAttempt | null = null;
-  #disconnectObserver: MutationObserver | null = null;
 
   // --- Runtime, diagnostics, and host ownership ---
 
@@ -381,7 +380,6 @@ export class PdfjsViewer {
   #pdfjs: typeof PDFJS;
   #logger: PdfjsViewerLogger | null;
   #runtimeRegistration: RuntimeViewerRegistration | null = null;
-  #runtimeAttached = false;
   #viewerId: string;
   #keyboardScope: PdfjsViewerKeyboardScope | null = "viewer";
   #hostActive = true;
@@ -732,7 +730,6 @@ export class PdfjsViewer {
 
   // --- Resize observation and progress feedback ---
 
-  #containerResizeObserver: ResizeObserver | null = null;
   #containerResizeRaf: number | null = null;
   #resizeRaf: number | null = null;
   #documentProgressFeedback!: DocumentProgressFeedback;
@@ -913,6 +910,11 @@ export class PdfjsViewer {
           },
           this.#printFeature.defaults,
         );
+        this.#viewerLifetime.onCancel(() => {
+          const setup = this.#viewerPrintSetup;
+          this.#viewerPrintSetup = null;
+          setup?.destroy();
+        });
       }
       const documentInformationDialog =
         this.#ownedUiEl?.querySelector<HTMLDialogElement>(".pdf-document-information") ?? null;
@@ -935,6 +937,11 @@ export class PdfjsViewer {
               ),
           },
         );
+        this.#viewerLifetime.onCancel(() => {
+          const information = this.#viewerDocumentInformation;
+          this.#viewerDocumentInformation = null;
+          information?.destroy();
+        });
       }
       this.#documentPresentation = new DocumentPresentation(
         {
@@ -1083,6 +1090,7 @@ export class PdfjsViewer {
           isFormControlTarget: target => this.#documentPresentation.isFormControlTarget(target),
         },
       });
+      this.#viewerLifetime.onCancel(() => this.#presentationInput.destroy());
       this.#syncNavigationHistoryControls();
 
       // Accessibility: Ensure container is focusable
@@ -1465,6 +1473,7 @@ export class PdfjsViewer {
             this.#documentTextPresentation.completeToolbarInteraction(token),
         },
       );
+      this.#viewerLifetime.onCancel(() => this.#viewerPanels.destroy());
       this.#viewerPanels.setAvailableViews(availableSidebarViews, initialSidebarView);
       this.#viewerFullscreen = new ViewerFullscreen({
         root: this.#pdfRootEl,
@@ -1530,13 +1539,17 @@ export class PdfjsViewer {
       this.#syncRenderingProfileControls();
 
       if (this.#keyboardScope === "global") {
-        this.#runtimeRegistration = {
+        const registration = {
           viewerId: this.#viewerId,
           ownerWindow: this.#ownerWindow,
-          handleKeyboardEvent: event => this.#handleKeyboardEvent(event),
+          handleKeyboardEvent: (event: KeyboardEvent) => this.#handleKeyboardEvent(event),
         };
-        getPdfjsViewerRuntimeAccess(this.#runtime).register(this.#runtimeRegistration);
-        this.#syncRuntimeActiveViewer();
+        runtimeAccess.register(registration);
+        this.#runtimeRegistration = registration;
+        this.#viewerLifetime.onCancel(() => {
+          this.#runtimeRegistration = null;
+          runtimeAccess.unregister(registration);
+        });
       } else if (this.#keyboardScope === "viewer") {
         this.#on(this.#pdfRootEl, "keydown", (event: Event) => {
           this.#handleKeyboardEvent(event as KeyboardEvent);
@@ -1547,24 +1560,30 @@ export class PdfjsViewer {
       // sidebar). DocumentView refreshes overflow, measured row geometry, and
       // render demand atomically without changing the selected canonical scale.
       if (typeof this.#ownerWindow.ResizeObserver !== "undefined") {
-        this.#containerResizeObserver = new this.#ownerWindow.ResizeObserver(() =>
-          this.#scheduleContainerLayoutSync(),
-        );
-        this.#containerResizeObserver.observe(this.#docContainerEl);
+        const resizeObserver = new this.#ownerWindow.ResizeObserver(() => {
+          if (this.#viewerLifetime.active) this.#scheduleContainerLayoutSync();
+        });
+        // Own the observer before observe(), which can fail during installation.
+        this.#viewerLifetime.onCancel(() => resizeObserver.disconnect());
+        resizeObserver.observe(this.#docContainerEl);
       }
 
       // --- Auto cleanup observer: destroys instance when removed from DOM ---
-      this.#disconnectObserver = new this.#ownerWindow.MutationObserver(() => {
-        if (!this.#ownerDocument.documentElement.contains(this.#pdfRootEl)) {
+      const disconnectObserver = new this.#ownerWindow.MutationObserver(() => {
+        if (
+          this.#viewerLifetime.active &&
+          !this.#ownerDocument.documentElement.contains(this.#pdfRootEl)
+        ) {
           this.destroy();
         }
       });
+      this.#viewerLifetime.onCancel(() => disconnectObserver.disconnect());
       const disconnectRoot = this.#ownerDocument.body ?? this.#ownerDocument.documentElement;
-      this.#disconnectObserver.observe(disconnectRoot, { childList: true, subtree: true });
+      disconnectObserver.observe(disconnectRoot, { childList: true, subtree: true });
 
       // --- Attach the document-free viewer to its runtime ---
-      getPdfjsViewerRuntimeAccess(this.#runtime).attachViewer();
-      this.#runtimeAttached = true;
+      runtimeAccess.attachViewer();
+      this.#viewerLifetime.onCancel(() => runtimeAccess.detachViewer());
       if (this.#features.screenWakeLock) {
         this.#viewerScreenWakeLock = new ViewerScreenWakeLock(
           this.#ownerWindow.navigator,
@@ -1573,6 +1592,8 @@ export class PdfjsViewer {
         this.#reconcileScreenWakeLock();
       }
       this.#syncScreenWakeLockControls();
+      // Failed setup must not displace another viewer's active keyboard route.
+      this.#syncRuntimeActiveViewer();
     } catch (error) {
       this.#rollbackConstruction();
       throw error;
@@ -1595,12 +1616,10 @@ export class PdfjsViewer {
    */
   public destroy(): void {
     if (this.#destroyed) return;
-    this.#viewerScreenWakeLock?.destroy();
-    this.#cancelPresentationMode(false);
-    if (this.#viewerFullscreen) void this.#viewerFullscreen.exit();
-    this.#viewerFullscreen?.destroy();
     this.#destroyed = true;
     this.#status = "destroyed";
+    this.#stopViewerModes();
+    this.#cancelPresentationMode(false);
     this.#cancelActiveLoad("destroyed");
     this.#setTextSelectionMode(false, false);
     const cancelled = this.#cancelDocumentWork();
@@ -1619,7 +1638,7 @@ export class PdfjsViewer {
         })()
       : Promise.resolve();
 
-    this.#releaseViewerInfrastructure();
+    this.#viewerLifetime.cancel();
     this.#documentOutlinePresentation.destroy();
     this.#documentAttachmentsPresentation.destroy();
     this.#documentLayersPresentation.destroy();
@@ -1679,9 +1698,7 @@ export class PdfjsViewer {
     // Remove only UI created by this package. Caller-owned roots and custom UI stay intact.
     this.#zoomLimitHintEl?.remove();
     this.#zoomLimitHintEl = null;
-    this.#ownedUiEl?.remove();
-    this.#ownedUiEl = null;
-    this.#removeOwnedViewerMarkers();
+    this.#removeOwnedViewerUi();
 
     this.#log("debug", "destroyed", "Viewer resources were released");
   }
@@ -4908,81 +4925,27 @@ export class PdfjsViewer {
     if (loadingTask) await loadingSettlement;
   }
 
-  /**
-   * Releases permanent listeners, observers, runtime registration, and viewer
-   * timers after document invalidation. Called only by idempotent {@link destroy};
-   * close/replacement deliberately preserve this infrastructure and custom UI.
-   */
-  #releaseViewerInfrastructure(): void {
-    this.#viewerScreenWakeLock?.destroy();
-    this.#presentationInput.destroy();
-    this.#viewerLifetime.cancel();
-    this.#viewerPrintSetup?.destroy();
-    this.#viewerPrintSetup = null;
-    this.#viewerDocumentInformation?.destroy();
-    this.#viewerDocumentInformation = null;
-    this.#viewerPanels.destroy();
-    this.#viewerFullscreen?.destroy();
-    this.#disconnectObserver?.disconnect();
-    this.#disconnectObserver = null;
-    this.#containerResizeObserver?.disconnect();
-    this.#containerResizeObserver = null;
-    this.#syncRuntimeActiveViewer(false);
-    if (this.#runtimeRegistration)
-      getPdfjsViewerRuntimeAccess(this.#runtime).unregister(this.#runtimeRegistration);
-    this.#runtimeRegistration = null;
-    if (this.#runtimeAttached) {
-      getPdfjsViewerRuntimeAccess(this.#runtime).detachViewer();
-      this.#runtimeAttached = false;
-    }
+  /** Stops mode owners before document teardown can reconcile them. */
+  #stopViewerModes(): void {
+    runCleanup(() => this.#viewerScreenWakeLock?.destroy());
+    // The owner handles exact-root exit without publishing a state change during teardown.
+    runCleanup(() => this.#viewerFullscreen?.destroy());
   }
 
+  /** Discards partial, document-free setup without replacing the original setup error. */
   #rollbackConstruction(): void {
-    runCleanup(() => this.#viewerScreenWakeLock?.destroy());
-    runCleanup(() =>
-      (this.#presentationInput as PresentationInputController | undefined)?.destroy(),
-    );
-    this.#viewerLifetime.cancel();
-    runCleanup(() => this.#viewerPrintSetup?.destroy());
-    this.#viewerPrintSetup = null;
-    runCleanup(() => this.#viewerDocumentInformation?.destroy());
-    this.#viewerDocumentInformation = null;
-    runCleanup(() => (this.#viewerPanels as ViewerPanels | undefined)?.destroy());
-    runCleanup(() => (this.#viewerFullscreen as ViewerFullscreen | undefined)?.destroy());
-    this.#disconnectObserver?.disconnect();
-    this.#disconnectObserver = null;
-    this.#containerResizeObserver?.disconnect();
-    this.#containerResizeObserver = null;
-    if (this.#runtimeRegistration) {
-      runCleanup(() =>
-        getPdfjsViewerRuntimeAccess(this.#runtime).unregister(this.#runtimeRegistration!),
-      );
-      this.#runtimeRegistration = null;
-    }
-    if (this.#runtimeAttached) {
-      runCleanup(() => getPdfjsViewerRuntimeAccess(this.#runtime).detachViewer());
-      this.#runtimeAttached = false;
-    }
-    runCleanup(() =>
-      (this.#documentOutlinePresentation as DocumentOutlinePresentation | undefined)?.destroy(),
-    );
-    runCleanup(() =>
-      (
-        this.#documentAttachmentsPresentation as DocumentAttachmentsPresentation | undefined
-      )?.destroy(),
-    );
-    runCleanup(() =>
-      (this.#documentLayersPresentation as DocumentLayersPresentation | undefined)?.destroy(),
-    );
-    runCleanup(() => (this.#documentLayers as DocumentLayers | undefined)?.destroy());
-    runCleanup(() => (this.#documentThumbnails as DocumentThumbnails | undefined)?.destroy());
-    runCleanup(() =>
-      (this.#documentTextPresentation as DocumentTextPresentation | undefined)?.destroy(),
-    );
-    runCleanup(() => (this.#documentView as DocumentView | undefined)?.resetDocument());
-    this.#ownedUiEl?.remove();
-    this.#ownedUiEl = null;
-    this.#removeOwnedViewerMarkers();
+    this.#destroyed = true;
+    this.#stopViewerModes();
+    runCleanup(() => this.#documentLifetime.cancel());
+    runCleanup(() => this.#viewerLifetime.cancel());
+    runCleanup(() => this.#documentOutlinePresentation?.destroy());
+    runCleanup(() => this.#documentAttachmentsPresentation?.destroy());
+    runCleanup(() => this.#documentLayersPresentation?.destroy());
+    runCleanup(() => this.#documentLayers?.destroy());
+    runCleanup(() => this.#documentThumbnails?.destroy());
+    runCleanup(() => this.#documentTextPresentation?.destroy());
+    runCleanup(() => this.#documentView?.resetDocument());
+    runCleanup(() => this.#removeOwnedViewerUi());
   }
 
   #applyViewerMarkers(): void {
@@ -5004,7 +4967,10 @@ export class PdfjsViewer {
     this.#ownedMarkerElements.add(element);
   }
 
-  #removeOwnedViewerMarkers(): void {
+  /** Removes generated UI and only the markers this viewer installed. */
+  #removeOwnedViewerUi(): void {
+    this.#ownedUiEl?.remove();
+    this.#ownedUiEl = null;
     for (const element of this.#ownedMarkerElements)
       element.removeAttribute(PDFJS_VIEWER_ROOT_ATTRIBUTE);
     this.#ownedMarkerElements.clear();
