@@ -6383,6 +6383,137 @@ test("search UI reports zero results without retaining highlights", async ({ pag
   await expect(page.locator("#primary .pdf-search-highlight")).toHaveCount(0);
 });
 
+test("live search coalesces edits and explicit navigation flushes the latest query", async ({
+  page,
+}) => {
+  const root = page.locator("#primary");
+  const count = root.locator(".pdf-search-count");
+  await page.evaluate(() => window.fixture.primary.search("Fixture"));
+  await root.locator(".pdf-search-toggle-btn").click();
+  const beforeResults = await root.evaluate(async element => {
+    const viewer = window.fixture.primary;
+    const field = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+    const count = element.querySelector(".pdf-search-count")!;
+    const edit = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      return count.textContent;
+    };
+    const first = edit("no matching fixture text");
+    const second = edit("CrossBoundary");
+    const latest = edit("Fixture");
+    const detached = await viewer.search("CrossBoundary");
+    return { first, second, latest, detached };
+  });
+  expect(beforeResults).toEqual({
+    first: "",
+    second: "",
+    latest: "",
+    detached: {
+      ok: true,
+      query: "CrossBoundary",
+      matches: [
+        {
+          page: 1,
+          segments: [
+            { text: "Cross", characterIndex: 0, length: 5 },
+            { text: "Boundary", characterIndex: 0, length: 8 },
+          ],
+        },
+      ],
+    },
+  });
+  await expect(count).toHaveText("1/3");
+  const steps = await root.evaluate(element => {
+    const field = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+    const count = element.querySelector(".pdf-search-count")!;
+    const edit = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const key = (key: string, shiftKey = false) => {
+      field.dispatchEvent(
+        new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }),
+      );
+      return count.textContent;
+    };
+    edit("Fixture");
+    const enter = key("Enter");
+    edit("Fixture");
+    const backwards = key("F3", true);
+    edit("Fixture");
+    element.querySelector<HTMLButtonElement>(".pdf-search-next-btn")!.click();
+    const next = count.textContent;
+    edit("Fixture");
+    element.querySelector<HTMLButtonElement>(".pdf-search-previous-btn")!.click();
+    const previous = count.textContent;
+    edit("F");
+    return { enter, backwards, next, previous, short: count.textContent, force: key("Enter") };
+  });
+  expect(steps).toMatchObject({
+    enter: "2/3",
+    backwards: "3/3",
+    next: "2/3",
+    previous: "3/3",
+    short: "",
+    force: /^1\/\d+$/,
+  });
+});
+
+test("superseded live search does not move the viewport or republish after panel close or replacement", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const root = page.locator("#primary");
+  const input = root.locator(".pdf-search-input");
+  const count = root.locator(".pdf-search-count");
+  await page.evaluate(() => window.fixture.primary.search("Fixture"));
+  await page.clock.install();
+  await root.locator(".pdf-search-toggle-btn").click();
+  await root.evaluate(element => {
+    const input = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+    input.value = "CrossBoundary";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    window.fixture.primary.navigateToPage(3);
+  });
+  await page.clock.runFor(450);
+  await expect(count).toHaveText("1/1");
+  expect(await page.evaluate(() => window.fixture.primary.state.currentPage)).toBe(3);
+
+  await page.evaluate(() => window.fixture.primary.navigateToPage(1));
+  await page.clock.runFor(100);
+  const rowScrollTop = await root.evaluate(element => {
+    const viewer = window.fixture.primary;
+    const input = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    viewer.nextRow(false);
+    return element.querySelector(".pdf-container")!.scrollTop;
+  });
+  expect(rowScrollTop).toBeGreaterThan(0);
+  await page.clock.runFor(450);
+  await expect(count).toHaveText("1/1");
+  expect(await page.evaluate(() => window.fixture.primary.state.currentPage)).toBeGreaterThan(1);
+
+  await input.fill("Fixture");
+  await input.press("Escape");
+  await page.clock.runFor(500);
+  await expect(count).toBeEmpty();
+  await expect(root.locator(".pdf-search-highlight")).toHaveCount(0);
+
+  await root.locator(".pdf-search-toggle-btn").click();
+  expect(
+    await root.evaluate(element => {
+      const input = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+      input.value = "Fixture";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      return window.fixture.primary.load("/replacement-fixture.pdf");
+    }),
+  ).toMatchObject({ ok: true });
+  await page.clock.runFor(500);
+  await expect(count).toBeEmpty();
+  await expect(root.locator(".pdf-search-highlight")).toHaveCount(0);
+});
+
 test("custom search buttons track result availability without a counter", async ({ page }) => {
   const disabled = { previousDisabled: true, nextDisabled: true };
   const enabled = { previousDisabled: false, nextDisabled: false };

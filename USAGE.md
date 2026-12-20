@@ -756,6 +756,11 @@ preparation, and completed work is reused until the document is replaced or clos
 Preparation state is available through `viewer.state`, accessible busy/status markup, and the
 exported `searchPreparing`, `outlinePreparing`, and `attachmentsPreparing` state classes.
 
+After indexing, live search waits briefly for typing to settle and yields to the browser
+while matching. The counter and highlights show only complete results for the latest edit.
+Enter, F3, Previous, and Next finish a pending query before stepping. The detached `search()`
+API still returns all matches and does not change the live query.
+
 ## PDF.js document loading
 
 URL loading is delegated to PDF.js so streaming, byte-range requests, credentials, and

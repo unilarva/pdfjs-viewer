@@ -92,6 +92,8 @@ test("source extraction indexes override text and rebuilds only an invalidated c
   const feature = new DocumentSearch();
   assert.equal(await feature.prepare(searchHost), true);
   const unchangedItems = feature.itemsForPage(2);
+  const scan = feature.scanMatches("override", { caseSensitive: false, diacritics: "smart" });
+  assert.deepEqual(scan.next(), { done: false, value: undefined });
   revisions[0]++;
   feature.invalidatePages(new Set([1]));
   assert.equal(feature.ready, false);
@@ -103,6 +105,7 @@ test("source extraction indexes override text and rebuilds only an invalidated c
     [],
   );
   assert.equal(await feature.prepare(searchHost), true);
+  assert.deepEqual(scan.next(), { done: true, value: [] });
   assert.deepEqual(reads, [2, 1]);
   assert.deepEqual(releases, [2, 1]);
   assert.equal(feature.itemsForPage(2), unchangedItems);

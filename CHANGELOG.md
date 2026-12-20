@@ -10,6 +10,8 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
   keeping explicit PDF text selection available.
 - Keep Previous and Next search result buttons in sync in custom toolbars that omit the result
   counter.
+- Keep typing and rendering responsive during live search in text-heavy PDFs without showing
+  partial results or changing detached `search()` results.
 - Preserve the exact destination when entering presentation mode during or immediately after a page
   jump, including jumps to the second page of a spread.
 - Preserve newer navigation when presentation exit restores the previous layout and zoom.

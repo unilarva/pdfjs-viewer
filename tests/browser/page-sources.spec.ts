@@ -103,6 +103,50 @@ async function setup(page: Page, fontRendering: "native" | "geometric" = "native
   );
 }
 
+test("search index completion projects edits made by ready-state listeners", async ({ page }) => {
+  await setup(page);
+  const countAtCompletion = await page.locator("#primary").evaluate(element => {
+    element.addEventListener("pdf:statechange", function onState(event) {
+      if ((event as CustomEvent).detail.searchPreparation !== "ready") return;
+      element.removeEventListener("pdf:statechange", onState);
+      const input = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+      input.value = "Canonical page 8";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    return new Promise(resolve => {
+      element.addEventListener(
+        "pdf:searchindexcomplete",
+        () => resolve(element.querySelector(".pdf-search-count")!.textContent),
+        { once: true },
+      );
+      element.querySelector<HTMLButtonElement>(".pdf-search-toggle-btn")!.click();
+    });
+  });
+  expect(countAtCompletion).toBe("1/1");
+});
+
+test("live search drops its pending scan when a page source changes", async ({ page }) => {
+  await setup(page);
+  const source = await prepare(page, { labels: ["Auxiliary cobalt"] });
+  await page.evaluate(() => window.pageSourceTest.viewer.search("Canonical"));
+  const root = page.locator("#primary");
+  await root.locator(".pdf-search-toggle-btn").click();
+  const outcome = await root.evaluate(async (element, source) => {
+    const { viewer, sources } = window.pageSourceTest;
+    const input = element.querySelector<HTMLInputElement>(".pdf-search-input")!;
+    input.value = "Canonical";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return viewer.setPageSourceOverrides(
+      [{ page: 1, source: sources[source], sourcePage: 1 }],
+      viewer.documentId!,
+    );
+  }, source);
+  expect(outcome).toMatchObject({ ok: true });
+  await expect(root.locator(".pdf-search-count")).toHaveText("1/7");
+  const result = await page.evaluate(() => window.pageSourceTest.viewer.search("Canonical"));
+  expect(result.ok && result.matches.map(match => match.page)).toEqual([2, 3, 4, 5, 6, 7, 8]);
+});
+
 for (const failure of ["allocation", "render"] as const) {
   test(`@mobile retired direct-render surface preserves ${failure} failure accounting`, async ({
     page,

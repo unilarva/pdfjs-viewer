@@ -6070,7 +6070,15 @@ window.fixture = {
       }
       await indexed;
       const matching = buttons();
-      const noMatches = query("no matching fixture text");
+      const noMatches = await new Promise<ReturnType<typeof buttons>>(resolve => {
+        const observer = new MutationObserver(() => {
+          if (!next.disabled) return;
+          observer.disconnect();
+          resolve(buttons());
+        });
+        observer.observe(next, { attributeFilter: ["disabled"] });
+        query("no matching fixture text");
+      });
       const beforeClear = query("Fixture");
       const empty = query("");
       const beforeReplacement = query("Fixture");
@@ -6619,12 +6627,20 @@ window.fixture = {
       host.querySelector<HTMLElement>(".pdf-sidebar")?.dataset.open !== "true";
     host.querySelector<HTMLButtonElement>(".pdf-search-toggle-btn")?.click();
     const uiSearchInput = host.querySelector<HTMLInputElement>(".pdf-search-input")!;
-    uiSearchInput.value = "fixture";
-    uiSearchInput.dispatchEvent(new Event("input", { bubbles: true }));
-    const lowercaseSearchCount = host.querySelector(".pdf-search-count")?.textContent;
-    uiSearchInput.value = "Fixture";
-    uiSearchInput.dispatchEvent(new Event("input", { bubbles: true }));
-    const exactCaseSearchCount = host.querySelector(".pdf-search-count")?.textContent;
+    const uiSearchCount = host.querySelector(".pdf-search-count")!;
+    const liveCount = (query: string) =>
+      new Promise<string>(resolve => {
+        const observer = new MutationObserver(() => {
+          if (!uiSearchCount.textContent) return;
+          observer.disconnect();
+          resolve(uiSearchCount.textContent);
+        });
+        observer.observe(uiSearchCount, { childList: true });
+        uiSearchInput.value = query;
+        uiSearchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    const lowercaseSearchCount = await liveCount("fixture");
+    const exactCaseSearchCount = await liveCount("Fixture");
     host.querySelector<HTMLButtonElement>(".pdf-sidebar-toggle-btn")?.click();
     const uiOutlineInput = host.querySelector<HTMLInputElement>(".pdf-outline-filter-input")!;
     uiOutlineInput.value = "CAFÉ chapter";

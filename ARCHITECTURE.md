@@ -1094,6 +1094,16 @@ match selection while `DocumentTextPresentation` freezes and indexes result sets
 Matches never cross pages and introduce no synthetic separators: source whitespace remains
 searchable when PDF.js includes it in an item. Each page-stream match is projected by binary
 search and a short forward scan to its smallest ordered set of exact source-item segments.
+
+For live edits against a ready index, the facade owns one pending scan on the document
+lifetime. It waits briefly for newer input, advances the same page matcher in short tasks,
+and projects counts and highlights only when the scan is complete. Query edits, search panel
+close, document teardown, and source changes drop pending work. Enter/F3 and result buttons
+finish a pending scan before stepping. Newer reading movement suppresses the delayed live
+jump without discarding the results. Detached queries and the initial index-to-UI handoff
+still consume complete results synchronously once preparation is ready. Index extraction and
+page ownership are unchanged.
+
 Active-match changes use stable page/segment keys and toggle cached node classes;
 they do not rebuild ranges or replace nodes. The active match independently pins and demands
 its page until navigation moves or clears it, so scrolling and asynchronous viewport updates

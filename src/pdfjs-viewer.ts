@@ -552,6 +552,8 @@ export class PdfjsViewer {
   #searchPreparationState: PdfjsViewerFeaturePreparationState = "idle";
   #searchQuery: string = "";
   #searchQueryForced = false;
+  #liveSearch: { scan: Generator<void, DocumentTextMatch[]>; timer: number | null } | null = null;
+  #canLiveSearchJump: (() => boolean) | null = null;
   #searchMatches: DocumentTextMatch[] = [];
   #presentedSearchMatches: readonly DocumentTextMatch[] | null = null;
   #searchPos: number = -1;
@@ -4784,6 +4786,9 @@ export class PdfjsViewer {
     this.#viewOperationGeneration++;
     this.#pendingRotationRequest = null;
     this.#documentLifetime.cancel();
+    this.#liveSearch = null;
+    this.#canLiveSearchJump = null;
+    this.#presentedSearchMatches = null;
     this.#printGeometryPreparations.clear();
     runCleanup(() => this.#loadAbort?.abort());
     this.#loadAbort = null;
@@ -6969,14 +6974,12 @@ export class PdfjsViewer {
   }
 
   #wirePanelsAndSearch(): void {
-    // Search UI
     if (this.#searchInputEl)
       this.#on(this.#searchInputEl, "input", e => {
-        const v = (e.target as HTMLInputElement).value;
-        this.#updateSearchQuery(v, false); // live: non-forced
+        this.#updateSearchQuery((e.target as HTMLInputElement).value);
       });
-    if (this.#searchPrevBtnEl) this.#on(this.#searchPrevBtnEl, "click", () => this.#searchPrev());
-    if (this.#searchNextBtnEl) this.#on(this.#searchNextBtnEl, "click", () => this.#searchNext());
+    if (this.#searchPrevBtnEl) this.#on(this.#searchPrevBtnEl, "click", () => this.#stepSearch(-1));
+    if (this.#searchNextBtnEl) this.#on(this.#searchNextBtnEl, "click", () => this.#stepSearch(1));
   }
 
   #wireDocumentActions(): void {
@@ -7104,13 +7107,14 @@ export class PdfjsViewer {
 
   /** Clears document-search state when its popover closes. */
   #resetSearchPanel(): void {
-    this.#clearAllHighlights(true);
+    this.#cancelLiveSearch();
+    this.#canLiveSearchJump = null;
     if (this.#searchInputEl) this.#searchInputEl.value = "";
     this.#searchQuery = "";
     this.#searchQueryForced = false;
     this.#searchMatches = [];
-    this.#presentedSearchMatches = null;
     this.#searchPos = -1;
+    this.#syncTextSearchMatches();
     this.#updateSearchCount();
   }
 
@@ -7364,6 +7368,8 @@ export class PdfjsViewer {
           this.#documentTextPresentation.invalidatePages(pages);
           const wasPreparing =
             this.#documentSearch.ready || this.#documentSearch.preparation != null;
+          this.#cancelLiveSearch();
+          this.#canLiveSearchJump = null;
           this.#documentSearch.invalidatePages(pages);
           const active = this.#searchMatches[this.#searchPos];
           this.#searchMatches = this.#searchMatches.filter(match => !pages.has(match.page));
@@ -7593,12 +7599,6 @@ export class PdfjsViewer {
         this.#scrollToRow(current - 1, true);
         break;
     }
-  }
-
-  /** Clears search matches through the text-presentation owner. */
-  #clearAllHighlights(reconcileDemand = false): void {
-    this.#documentTextPresentation.setSearchMatches([]);
-    if (reconcileDemand && this.#pdf && this.#documentView.hasRows) this.#reconcileRendering();
   }
 
   // --- Row navigation and destination selection state ---
@@ -7942,6 +7942,7 @@ export class PdfjsViewer {
 
   /** Releases only installed movement state without superseding unresolved semantic requests. */
   #releasePendingExplicitMovement(): void {
+    this.#canLiveSearchJump = null;
     this.#clearNavigationControlFocus();
     this.#documentView.clearNavigationPoint();
     this.#pendingExplicitNavigationIntent = null;
@@ -8260,6 +8261,7 @@ export class PdfjsViewer {
     smooth: boolean = true,
     hadFocus?: boolean,
     recordHistory = false,
+    isCurrent = () => true,
   ): void {
     const intent = Object.freeze({
       page: targetPage,
@@ -8279,6 +8281,7 @@ export class PdfjsViewer {
     const vv = this.#ownerWindow.visualViewport;
     const doSmooth = () => {
       this.#documentLifetime.requestAnimationFrame(() => {
+        if (!isCurrent()) return;
         if (explicitNavigation) {
           if (!this.#isCurrentNavigationIntent(explicitNavigation)) return;
           this.#commitNavigationIntent(explicitNavigation, intent, true);
@@ -8602,16 +8605,7 @@ export class PdfjsViewer {
       case "F3": // F3/Shift+F3: next/prev search result
         if (!this.#searchInputEl) break;
         e.preventDefault();
-        const val = this.#searchInputEl?.value ?? "";
-        if (val.length === 1) {
-          // One-char searches require manual query updates
-          this.#updateSearchQuery(val, true);
-        }
-        if (e.shiftKey) {
-          this.#searchPrev();
-        } else {
-          this.#searchNext();
-        }
+        this.#stepSearch(e.shiftKey ? -1 : 1, this.#searchInputEl.value);
     }
   }
 
@@ -8644,31 +8638,42 @@ export class PdfjsViewer {
     const preparation = this.#documentSearch.prepare(this.#searchHost());
     if (this.#documentSearch.preparation === existingPreparation) return preparation;
     void preparation.then(ready => {
-      if (
-        !this.#isCurrentDocument(pdf, generation) ||
-        sourceRevision !== this.#pageSourceBatchRevision
-      )
-        return;
+      const current = () =>
+        this.#isCurrentDocument(pdf, generation) &&
+        sourceRevision === this.#pageSourceBatchRevision;
+      if (!current()) return;
+      const previousMatches = this.#searchMatches;
       this.#setPreparationState("search", ready ? "ready" : "error");
+      if (!current()) return;
       if (this.#searchPreparationUpdatesUi) this.#searchPanelEl?.removeAttribute("aria-busy");
-      if (ready && this.#searchPreparationUpdatesUi) {
-        if (this.#searchQuery && (this.#searchQuery.length >= 2 || this.#searchQueryForced)) {
-          this.#recomputeMatches();
-          if (this.#searchMatches.length) {
-            this.#searchPos = 0;
-            if (navigateResults) this.#jumpToSearchPos(this.#searchQueryForced);
+      if (this.#searchPreparationUpdatesUi) {
+        // A ready-state listener can edit or explicitly step before the completion event.
+        if (ready && this.#finishPendingLiveSearch()) {
+          this.#showSearchResults("live");
+        } else if (
+          ready &&
+          previousMatches === this.#searchMatches &&
+          (this.#searchQuery.length >= 2 || this.#searchQueryForced)
+        ) {
+          this.#searchMatches = this.#documentSearch.findMatches(
+            this.#searchQuery,
+            this.#behavior.searchQueryOptions,
+          );
+          this.#searchPos = this.#searchMatches.length ? 0 : -1;
+          this.#showSearchResults(
+            navigateResults ? (this.#searchQueryForced ? "explicit" : "live") : undefined,
+          );
+        } else if (!ready || previousMatches === this.#searchMatches) {
+          if (!ready) {
+            this.#searchMatches = [];
+            this.#searchPos = -1;
           }
-        } else {
-          this.#updateSearchCount();
+          this.#showSearchResults();
+          if (!ready && current() && this.#searchCountEl)
+            this.#searchCountEl.textContent = this.#labels.searchPreparationError;
         }
       }
-      if (!ready && this.#searchPreparationUpdatesUi) {
-        this.#searchMatches = [];
-        this.#searchPos = -1;
-        this.#updateSearchCount();
-        if (this.#searchCountEl)
-          this.#searchCountEl.textContent = this.#labels.searchPreparationError;
-      }
+      if (!current()) return;
       this.#emitPreparationEvent(
         "pdf:searchindexcomplete",
         ready
@@ -8679,91 +8684,94 @@ export class PdfjsViewer {
     return preparation;
   }
 
-  /**
-   * Updates the current search query and refreshes highlights in the viewer.
-   *
-   * @param q - The new query string entered by the user.
-   * @param force - Whether to force update the query state (e.g., triggered by Enter/F3/Next/Prev),
-   *                or treat it as live typing (default: false).
-   *
-   * Behavior:
-   * - Trims the query while retaining its original case and diacritics.
-   * - Clears existing highlights when the query changes.
-   * - Ignores short queries (< 2 chars) unless forced.
-   * - Recomputes matches and highlights across rendered pages.
-   * - In live typing mode: jumps to the first match immediately.
-   * - In forced mode: keeps the current search position, navigation is handled elsewhere.
-   */
-  #updateSearchQuery(q: string, force = false): void {
-    this.#searchQuery = (q || "").trim();
-    this.#searchQueryForced = force;
-    this.#clearAllHighlights();
-    if (!force && this.#searchQuery.length < 2) {
-      this.#searchMatches = [];
-      this.#searchPos = -1;
-      this.#updateSearchCount();
-      this.#syncTextSearchMatches();
-      return;
+  /** Admits the latest edit; no match from the preceding query remains actionable. */
+  #updateSearchQuery(query: string): void {
+    this.#cancelLiveSearch();
+    this.#searchQuery = query.trim();
+    this.#searchQueryForced = false;
+    this.#canLiveSearchJump = null;
+    if (this.#searchMatches.length) this.#searchMatches = [];
+    this.#searchPos = -1;
+    if (this.#searchQuery.length >= 2) {
+      this.#armLiveSearchJump();
+      if (this.#documentSearch.ready) {
+        this.#searchPreparationUpdatesUi = true;
+        this.#scheduleLiveSearch();
+      }
     }
-    if (!this.#documentSearch.ready) {
-      this.#searchMatches = [];
-      this.#searchPos = -1;
-      this.#updateSearchCount();
-      this.#syncTextSearchMatches();
+    this.#showSearchResults();
+    if (this.#searchQuery.length >= 2 && !this.#documentSearch.ready)
       void this.#prepareSearchIndex();
-      return;
-    }
-    this.#recomputeMatches();
-    if (!this.#searchQuery || this.#searchMatches.length === 0) {
-      this.#searchPos = -1;
-      this.#updateSearchCount();
-      this.#syncTextSearchMatches();
-      return;
-    }
-    if (!force) {
-      // Live typing case -> go to *first* match
-      this.#searchPos = 0;
-      this.#jumpToSearchPos();
-    }
-    // Forced case (Enter/F3/Next/Prev) -> leave pointer unchanged,
-    // navigation will be handled by searchNext/searchPrev
-    this.#syncTextSearchMatches();
   }
 
-  /**
-   * Recomputes all matches of the current search query (`#searchQuery`)
-   * across immutable page-level source-segment matches from the complete index.
-   *
-   * - Clears any previously stored matches.
-   * - If no search query is set, just updates the search count and exits.
-   * - Otherwise, checks each page's concatenated source stream for occurrences
-   *   under the configured matching policy.
-   * - Each match records its page and exact ordered source-item segments.
-   * - Finally, updates the total match count.
-   */
-  #recomputeMatches(): void {
-    this.#searchMatches = [];
-    if (!this.#searchQuery) {
-      this.#updateSearchCount();
-      return;
-    }
+  /** A delayed live jump must not override movement accepted after the edit. */
+  #armLiveSearchJump(): void {
+    const navigationGeneration = this.#navigationIntentGeneration;
+    const commitRevision = this.#navigationCommitRevision;
+    const { scrollTop, scrollLeft } = this.#docContainerEl;
+    const canJump = () =>
+      this.#canLiveSearchJump === canJump &&
+      navigationGeneration === this.#navigationIntentGeneration &&
+      commitRevision === this.#navigationCommitRevision &&
+      scrollTop === this.#docContainerEl.scrollTop &&
+      scrollLeft === this.#docContainerEl.scrollLeft;
+    this.#canLiveSearchJump = canJump;
+  }
 
-    this.#searchMatches = this.#documentSearch.findMatches(
-      this.#searchQuery,
-      this.#behavior.searchQueryOptions,
-    );
-    this.#updateSearchCount();
-    this.#syncTextSearchMatches();
+  /** Gives typing and rendering time between whole-page units of the latest query. */
+  #scheduleLiveSearch(): void {
+    const pending = {
+      scan: this.#documentSearch.scanMatches(this.#searchQuery, this.#behavior.searchQueryOptions),
+      timer: null as number | null,
+    };
+    this.#liveSearch = pending;
+    const run = () => {
+      if (this.#liveSearch !== pending) return;
+      const deadline = this.#ownerWindow.performance.now() + 8;
+      do {
+        const step = pending.scan.next();
+        if (!step.done) continue;
+        this.#liveSearch = null;
+        this.#searchMatches = step.value;
+        this.#searchPos = step.value.length ? 0 : -1;
+        this.#showSearchResults("live");
+        return;
+      } while (this.#ownerWindow.performance.now() < deadline);
+      pending.timer = this.#documentLifetime.setTimeout(run, 0);
+    };
+    pending.timer = this.#documentLifetime.setTimeout(run, 75);
+  }
+
+  /** Cancels the scheduled continuation, returning the scan for explicit navigation if needed. */
+  #cancelLiveSearch(): Generator<void, DocumentTextMatch[]> | undefined {
+    const pending = this.#liveSearch;
+    if (!pending) return;
+    this.#liveSearch = null;
+    this.#documentLifetime.clearTimeout(pending.timer);
+    return pending.scan;
+  }
+
+  /** Synchronously selects the first result of a scheduled query without projecting it. */
+  #finishPendingLiveSearch(): boolean {
+    const scan = this.#cancelLiveSearch();
+    if (!scan) return false;
+    let step = scan.next();
+    while (!step.done) step = scan.next();
+    this.#searchMatches = step.value;
+    this.#searchPos = step.value.length ? 0 : -1;
+    return true;
   }
 
   #syncTextSearchMatches(): void {
-    const active = this.#searchMatches[this.#searchPos];
-    if (this.#presentedSearchMatches !== this.#searchMatches) {
-      this.#documentTextPresentation.setSearchMatches(this.#searchMatches);
-      this.#presentedSearchMatches = this.#searchMatches;
-      if (this.#pdf && this.#documentView.hasRows) this.#reconcileRendering();
+    const matches = this.#searchMatches;
+    const changed = this.#presentedSearchMatches !== matches;
+    if (changed) {
+      this.#presentedSearchMatches = matches;
+      this.#documentTextPresentation.setSearchMatches(matches);
     }
-    this.#documentTextPresentation.setActiveSearchMatch(active ?? null);
+    if (this.#searchMatches !== matches) return;
+    this.#documentTextPresentation.setActiveSearchMatch(matches[this.#searchPos] ?? null);
+    if (changed && this.#pdf && this.#documentView.hasRows) this.#reconcileRendering();
   }
 
   /**
@@ -8771,92 +8779,87 @@ export class PdfjsViewer {
    * even when a custom toolbar omits the counter.
    */
   #updateSearchCount(): void {
-    const waitingForIndex = !!this.#searchQuery && !this.#documentSearch.ready;
-    const count = this.#searchCountEl;
-
-    if (count) {
-      if (waitingForIndex) {
-        count.textContent =
-          this.#searchPreparationState === "loading"
-            ? this.#labels.searchPreparing
-            : this.#searchPreparationState === "error"
-              ? this.#labels.searchPreparationError
-              : "";
-        count.classList.toggle(
-          PDFJS_VIEWER_STATE_CLASSES.searchPreparing,
-          this.#searchPreparationState === "loading",
-        );
-      } else {
-        count.classList.remove(PDFJS_VIEWER_STATE_CLASSES.searchPreparing);
-        if (!this.#searchQuery || (this.#searchQuery.length < 2 && this.#searchPos < 0)) {
-          count.textContent = "";
-        } else if (this.#searchMatches.length === 0) {
-          count.textContent = this.#formatters.searchResultCount(0);
-        } else {
-          count.textContent = this.#formatters.searchResultPosition(
-            this.#searchPos + 1,
-            this.#searchMatches.length,
-          );
-        }
-      }
-    }
-
-    const disableNavigation = waitingForIndex || this.#searchMatches.length === 0;
+    const query = this.#searchQuery;
+    const matches = this.#searchMatches;
+    const pos = this.#searchPos;
+    const pending = this.#liveSearch;
+    const waitingForIndex = !!query && !this.#documentSearch.ready;
+    const disableNavigation = waitingForIndex || (!pending && matches.length === 0);
     this.#searchPrevBtnEl?.toggleAttribute("disabled", disableNavigation);
     this.#searchNextBtnEl?.toggleAttribute("disabled", disableNavigation);
+    const count = this.#searchCountEl;
+    if (!count) return;
+    count.classList.toggle(
+      PDFJS_VIEWER_STATE_CLASSES.searchPreparing,
+      waitingForIndex && this.#searchPreparationState === "loading",
+    );
+    if (waitingForIndex) {
+      count.textContent =
+        this.#searchPreparationState === "loading"
+          ? this.#labels.searchPreparing
+          : this.#searchPreparationState === "error"
+            ? this.#labels.searchPreparationError
+            : "";
+    } else if (pending || !query || (query.length < 2 && pos < 0)) {
+      count.textContent = "";
+    } else {
+      const formatters = this.#formatters;
+      const text = matches.length
+        ? formatters.searchResultPosition(pos + 1, matches.length)
+        : formatters.searchResultCount(0);
+      // Consumer formatters can synchronously close the panel or change the query.
+      if (
+        query === this.#searchQuery &&
+        matches === this.#searchMatches &&
+        pos === this.#searchPos &&
+        this.#liveSearch === pending &&
+        this.#formatters === formatters
+      )
+        count.textContent = text;
+    }
   }
 
-  /**
-   * Jumps the viewer to the current search result.
-   * - Scrolls to the page containing the active match.
-   * - Updates the displayed search result count.
-   * - Refreshes highlights to ensure the active match is visually emphasized.
-   */
-  #jumpToSearchPos(recordHistory = false): void {
+  /** Projects one complete result set and optionally navigates to its active match. */
+  #showSearchResults(navigate?: "live" | "explicit"): void {
     const match = this.#searchMatches[this.#searchPos];
-    if (!match) return;
-
-    const vv = this.#ownerWindow.visualViewport;
-    const imeLikely =
-      !!this.#searchInputEl &&
-      (this.#ownerDocument.activeElement === this.#searchInputEl ||
-        !!(vv && typeof vv.height === "number" && this.#ownerWindow.innerHeight - vv.height > 80));
-    this.#scrollToPageWithImeGuard(match.page, true, imeLikely, recordHistory);
-
-    this.#updateSearchCount();
-    // Active navigation only toggles classes on cached highlight nodes.
+    const canJump = navigate === "live" ? this.#canLiveSearchJump : null;
+    if (match && (navigate === "explicit" || canJump?.())) {
+      this.#scrollToPageWithImeGuard(
+        match.page,
+        true,
+        this.#ownerDocument.activeElement === this.#searchInputEl,
+        navigate === "explicit",
+        canJump ?? undefined,
+      );
+    }
     this.#syncTextSearchMatches();
+    this.#updateSearchCount();
   }
 
-  /**
-   * Move the search cursor to the next match in the list.
-   * If no position is set, start from the first match.
-   * Wraps around to the beginning after the last match.
-   */
-  #searchNext(): void {
-    if (!this.#searchMatches.length) return;
-    if (this.#searchPos < 0) {
-      this.#searchPos = 0; // first activation
-    } else {
-      this.#searchPos = (this.#searchPos + 1) % this.#searchMatches.length;
+  /** Flushes a pending live query before stepping from its usual first result. */
+  #stepSearch(direction: -1 | 1, input?: string): void {
+    if (input?.length === 1 && this.#searchQuery !== input.trim()) this.#updateSearchQuery(input);
+    if (input?.length === 1 && this.#searchQuery) {
+      if (!this.#documentSearch.ready) {
+        this.#searchQueryForced = true;
+        void this.#prepareSearchIndex();
+        return;
+      }
+      if (!this.#searchQueryForced) {
+        this.#searchQueryForced = true;
+        this.#searchMatches = this.#documentSearch.findMatches(
+          this.#searchQuery,
+          this.#behavior.searchQueryOptions,
+        );
+      }
     }
-    this.#jumpToSearchPos(true);
-  }
-
-  /**
-   * Move the search cursor to the previous match in the list.
-   * If no position is set, start from the first match.
-   * Wraps around to the last match when moving before the first.
-   */
-  #searchPrev(): void {
-    if (!this.#searchMatches.length) return;
-    if (this.#searchPos < 0) {
-      this.#searchPos = 0; // first activation
-    } else {
-      this.#searchPos =
-        (this.#searchPos - 1 + this.#searchMatches.length) % this.#searchMatches.length;
+    if (!this.#documentSearch.ready) return;
+    this.#finishPendingLiveSearch();
+    const count = this.#searchMatches.length;
+    if (count) {
+      this.#searchPos = this.#searchPos < 0 ? 0 : (this.#searchPos + direction + count) % count;
     }
-    this.#jumpToSearchPos(true);
+    this.#showSearchResults(count ? "explicit" : undefined);
   }
 
   // --- Sidebar feature construction and filtering ---

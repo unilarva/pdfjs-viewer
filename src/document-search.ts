@@ -256,10 +256,23 @@ export class DocumentSearch {
 
   /** Returns canonical rich matches for an already-normalized current query. */
   public findMatches(query: string, options: NormalizedTextQueryOptions): DocumentTextMatch[] {
+    const scan = this.scanMatches(query, options);
+    let step = scan.next();
+    while (!step.done) step = scan.next();
+    return step.value;
+  }
+
+  /** Yields between pages without exposing partial matches to the caller. */
+  public *scanMatches(
+    query: string,
+    options: NormalizedTextQueryOptions,
+  ): Generator<void, DocumentTextMatch[]> {
     if (!this.#ready) return [];
+    const generation = this.#lifecycleGeneration;
     const compiled = compileTextQuery(query, options);
     const matches: DocumentTextMatch[] = [];
     for (const [page, indexedPage] of this.#pages) {
+      if (generation !== this.#lifecycleGeneration) return [];
       if (!this.#sourceIsCurrent(indexedPage)) continue;
       for (const match of findCompiledTextMatches(indexedPage.text, compiled)) {
         const segments = sourceSegments(indexedPage.items, match.index, match.length);
@@ -267,8 +280,9 @@ export class DocumentSearch {
           matches.push({ page, segments: Object.freeze(segments) });
         }
       }
+      yield;
     }
-    return matches;
+    return generation === this.#lifecycleGeneration ? matches : [];
   }
 
   /** Builds locally and atomically publishes only a complete, current candidate index. */
