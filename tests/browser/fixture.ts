@@ -32,11 +32,16 @@ import { discoverViewerUi } from "../../src/viewer-ui-discovery";
 import { PDFJS_VIEWER_UI_HOOKS } from "../../src/viewer-contracts";
 import type { RenderPresentationContext, RenderSurfaceLease } from "../../src/document-renderer";
 import { makeSyntheticPdf } from "./synthetic-pdf";
+import { createLayoutProbe } from "./layout-benchmark-fixture";
 import { instrumentPrintDocument, startPrintTrace } from "./replacement-print-fixture";
 
 declare global {
   interface Window {
     fixture: {
+      createLayoutProbe(
+        pageCount: number,
+        layout: "single" | "double",
+      ): ReturnType<typeof createLayoutProbe>;
       pageSources: {
         startPrintTrace: typeof startPrintTrace;
         makePdf: typeof makeSyntheticPdf;
@@ -636,6 +641,7 @@ document.addEventListener("securitypolicyviolation", event => {
 });
 
 window.fixture = {
+  createLayoutProbe: (pageCount, layout) => createLayoutProbe(pageCount, layout, workerSrc),
   pageSources: {
     startPrintTrace,
     makePdf: makeSyntheticPdf,

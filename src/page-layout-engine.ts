@@ -19,7 +19,7 @@
  * restores scroll position, and brackets reflow with renderer
  * invalidation/rebinding transitions. The facade no longer owns surface DOM.
  * The renderer consumes only the narrow exact-lease surface port. The
- * engine only applies scaled row gaps and measures registered row elements.
+ * engine computes scaled row gaps and measures registered row elements.
  * See the [architecture guide](../ARCHITECTURE.md) for the authoritative reflow,
  * reset, and renderer/layout ownership procedures.
  *
@@ -724,17 +724,6 @@ export class PageLayoutEngine {
     this.#rowHeights = nextHeights;
     this.#rowMetricsRevision++;
     return true;
-  }
-
-  /** Applies displayed-reference-page-relative gaps to the owned row elements. */
-  applyScaledGaps(currentScale: number): void {
-    const hGap = this.horizontalGapFor(currentScale);
-    const vGap = this.verticalGapFor(currentScale);
-    for (const rowEl of this.#rowEls) {
-      rowEl.style.gap = `${hGap}px`;
-      // Keep top/left/right margins the same; scale bottom spacing between rows.
-      rowEl.style.margin = `0 auto ${vGap}px auto`;
-    }
   }
 
   /**

@@ -9811,58 +9811,31 @@ test("page chrome receives canonical scale when transient zoom commits", async (
 });
 
 test("page gaps follow displayed page size and retain configured bounds", async ({ page }) => {
-  const fitted = await page.evaluate(() => {
-    const row = document.querySelector<HTMLElement>("#primary .pdf-row")!;
-    const page = row.querySelector<HTMLElement>(".pdf-page")!;
-    const displayedShortEdge = Math.min(
-      Number.parseFloat(page.style.width),
-      Number.parseFloat(page.style.height),
-    );
-    return {
-      scale: window.fixture.primary.state.scale,
-      verticalGap: Number.parseFloat(row.style.marginBottom),
-      expectedGap: Math.max(1, Math.min(256, (16 * displayedShortEdge) / 600)),
-    };
-  });
-  expect(Math.abs(fitted.verticalGap - fitted.expectedGap)).toBeLessThan(0.001);
+  const firstRow = page.locator("#primary .pdf-row").first();
+  const checkGaps = async () => {
+    const { shortEdge, gap, margin } = await firstRow.evaluate(row => {
+      const wrapper = row.querySelector<HTMLElement>(".pdf-page")!;
+      const { columnGap, marginBottom } = getComputedStyle(row);
+      return {
+        shortEdge: Math.min(parseFloat(wrapper.style.width), parseFloat(wrapper.style.height)),
+        gap: parseFloat(columnGap),
+        margin: parseFloat(marginBottom),
+      };
+    });
+    const scaled = (base: number) => Math.max(1, Math.min(16 * base, (base * shortEdge) / 600));
+    // Computed margins can be rounded to the browser's subpixel layout units.
+    expect(gap).toBeCloseTo(scaled(12), 1);
+    expect(margin).toBeCloseTo(scaled(16), 1);
+  };
 
-  await page.evaluate(scale => window.fixture.primary.zoomTo(scale * 1.5), fitted.scale);
-  await expect
-    .poll(() =>
-      page
-        .locator("#primary .pdf-row")
-        .first()
-        .evaluate(row => {
-          const page = row.querySelector<HTMLElement>(".pdf-page")!;
-          const displayedShortEdge = Math.min(
-            Number.parseFloat(page.style.width),
-            Number.parseFloat(page.style.height),
-          );
-          const gap = Number.parseFloat(row.style.marginBottom);
-          const expected = Math.max(1, Math.min(256, (16 * displayedShortEdge) / 600));
-          return Math.abs(gap - expected);
-        }),
-    )
-    .toBeLessThan(0.001);
-
+  await checkGaps();
+  await page.evaluate(() => window.fixture.primary.setPageLayout("double"));
+  await expect(firstRow.locator(".pdf-page")).toHaveCount(2);
+  await checkGaps();
+  await page.evaluate(() => window.fixture.primary.zoomBy(1.5));
+  await checkGaps();
   await page.evaluate(() => window.fixture.primary.fit());
-  await expect
-    .poll(() =>
-      page
-        .locator("#primary .pdf-row")
-        .first()
-        .evaluate(row => {
-          const page = row.querySelector<HTMLElement>(".pdf-page")!;
-          const displayedShortEdge = Math.min(
-            Number.parseFloat(page.style.width),
-            Number.parseFloat(page.style.height),
-          );
-          const gap = Number.parseFloat(row.style.marginBottom);
-          const expected = Math.max(1, Math.min(256, (16 * displayedShortEdge) / 600));
-          return Math.abs(gap - expected);
-        }),
-    )
-    .toBeLessThan(0.001);
+  await checkGaps();
 
   await page.addStyleTag({
     content: "#secondary { --pdf-page-hgap: 0px; --pdf-page-vgap: 0px; }",
@@ -9871,7 +9844,69 @@ test("page gaps follow displayed page size and retain configured bounds", async 
   await expect
     .poll(() => page.evaluate(() => window.fixture.secondary?.state.status))
     .toBe("ready");
-  await expect(page.locator("#secondary .pdf-row").first()).toHaveCSS("margin-bottom", "0px");
+  const secondaryRow = page.locator("#secondary .pdf-row").first();
+  await expect(secondaryRow).toHaveCSS("margin-bottom", "0px");
+  await expect(secondaryRow).toHaveCSS("column-gap", "0px");
+});
+
+test("row navigation uses custom CSS geometry after committed zoom", async ({ page }) => {
+  await page.addStyleTag({
+    content:
+      "#primary .pdf-row:first-child { min-height: 1800px; margin-bottom: 97px !important; }",
+  });
+  const result = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    await viewer.setPageLayout("double");
+    viewer.zoomTo(2);
+    viewer.navigateToPage(3);
+    const container = document.querySelector<HTMLElement>("#primary .pdf-container")!;
+    const [first, second] = container.querySelectorAll<HTMLElement>(".pdf-row");
+    return {
+      rowHeight: first.offsetHeight,
+      rowGap: second.offsetTop - first.offsetTop - first.offsetHeight,
+      scrollError: Math.abs(
+        second.getBoundingClientRect().top -
+          container.getBoundingClientRect().top -
+          container.clientTop,
+      ),
+    };
+  });
+  expect(result.rowHeight).toBe(1800);
+  expect(result.rowGap).toBe(97);
+  expect(result.scrollError).toBeLessThanOrEqual(1);
+});
+
+test("headless leading inset override does not change spacing between or after rows", async ({
+  page,
+}) => {
+  await page.addStyleTag({
+    content: "#primary .pdf-content { --pdf-page-vgap-scaled: 0px !important; }",
+  });
+  const result = await page.evaluate(async () => {
+    const { fixture } = window;
+    fixture.primary.destroy();
+    const rootEl = document.querySelector<HTMLElement>("#primary")!;
+    const viewer = fixture.pageSources.createViewer({
+      rootEl,
+      ui: "headless",
+      pageLayout: "single",
+    });
+    fixture.primary = viewer;
+    const loaded = await viewer.load("/fixture.pdf");
+    if (!loaded.ok) throw new Error(`Headless gap fixture did not load: ${loaded.reason}`);
+    await viewer.setPageLayout("double");
+    viewer.zoomTo(2);
+    const [first, last] = rootEl.querySelectorAll<HTMLElement>(".pdf-row");
+    return {
+      inset: first.offsetTop,
+      betweenRows: last.getBoundingClientRect().top - first.getBoundingClientRect().bottom,
+      trailingMargin: parseFloat(getComputedStyle(last).marginBottom),
+    };
+  });
+  const expectedGap = (16 * 612 * 2) / 600;
+  expect(result.inset).toBe(0);
+  expect(result.betweenRows).toBeCloseTo(expectedGap, 1);
+  expect(result.trailingMargin).toBeCloseTo(expectedGap, 1);
 });
 
 test("book singleton zoom uses the widest-row envelope without an initial horizontal jump", async ({

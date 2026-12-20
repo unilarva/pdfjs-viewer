@@ -372,7 +372,6 @@ test("owns initial topology, surfaces, canonical sizing, and render snapshot", (
     );
     assert.deepEqual(calls.slice(0, 3), ["text-reflow", "renderer-begin", "renderer-end"]);
     assert.equal(views[0]?.scale, view.scale);
-    assert.equal(view.contentElement?.style.getPropertyValue("--pdf-page-vgap-scaled"), "8px");
   });
 });
 
@@ -477,25 +476,26 @@ test("page gaps follow displayed page size across fit and explicit zoom", () => 
       preferredLayout: null,
     });
     const fittedScale = view.scale;
-    const row = view.contentElement?.children[0] as HTMLElement | undefined;
-    assert.equal(row?.style.gap, "6px");
-    assert.equal(row?.style.margin, "0 auto 8px auto");
+    const style = view.contentElement!.style;
+    const gaps = () => [
+      style.getPropertyValue("--pdf-row-hgap-scaled"),
+      style.getPropertyValue("--pdf-row-vgap-scaled"),
+      style.getPropertyValue("--pdf-page-vgap-scaled"),
+    ];
+    assert.deepEqual(gaps(), ["6px", "8px", "8px"]);
 
     container.clientWidth = 1_600;
     container.clientHeight = 1_200;
     view.resize();
     assert.equal(view.scale, fittedScale * 2);
-    assert.equal(row?.style.gap, "12px");
-    assert.equal(row?.style.margin, "0 auto 16px auto");
+    assert.deepEqual(gaps(), ["12px", "16px", "16px"]);
 
     view.setExplicitScale(fittedScale * 4);
     assert.equal(view.fitActive, false);
-    assert.equal(row?.style.gap, "24px");
-    assert.equal(row?.style.margin, "0 auto 32px auto");
+    assert.deepEqual(gaps(), ["24px", "32px", "32px"]);
 
     view.applyFit();
-    assert.equal(row?.style.gap, "12px");
-    assert.equal(row?.style.margin, "0 auto 16px auto");
+    assert.deepEqual(gaps(), ["12px", "16px", "16px"]);
   });
 });
 

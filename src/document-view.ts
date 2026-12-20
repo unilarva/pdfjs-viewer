@@ -1510,8 +1510,8 @@ export class DocumentView {
       rowElement.style.display = "flex";
       rowElement.style.flexDirection = "row";
       rowElement.style.justifyContent = "center";
-      rowElement.style.gap = `${this.#layout.horizontalGapPx}px`;
-      rowElement.style.margin = "0 auto var(--pdf-page-vgap, 1rem) auto";
+      rowElement.style.gap = "var(--pdf-row-hgap-scaled)";
+      rowElement.style.margin = "0 auto var(--pdf-row-vgap-scaled) auto";
       rowElement.style.width = "max-content";
       rowElement.replaceChildren();
       for (const pageNo of row) {
@@ -1559,11 +1559,14 @@ export class DocumentView {
   /** Applies canonical scale to surfaces, gaps, overflow, and row measurements. */
   #prepareScaledLayout(): void {
     this.#applyPageSurfaceSizes();
-    this.#layout.applyScaledGaps(this.#scale);
-    this.#content?.style.setProperty(
-      "--pdf-page-vgap-scaled",
-      `${this.#layout.verticalGapFor(this.#scale)}px`,
-    );
+    if (this.#content) {
+      const { style } = this.#content;
+      const verticalGap = `${this.#layout.verticalGapFor(this.#scale)}px`;
+      style.setProperty("--pdf-row-hgap-scaled", `${this.#layout.horizontalGapFor(this.#scale)}px`);
+      style.setProperty("--pdf-row-vgap-scaled", verticalGap);
+      // Keep the content inset independently overridable by host CSS.
+      style.setProperty("--pdf-page-vgap-scaled", verticalGap);
+    }
     this.#syncContentWidth();
     this.updateHorizontalScrollLock(false);
     this.refreshRowMetrics();

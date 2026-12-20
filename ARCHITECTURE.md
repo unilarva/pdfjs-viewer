@@ -433,6 +433,10 @@ the greater of 1 CSS pixel and sixteen times the configured value. The engine us
 values for DOM gaps, row bounds, overflow, visibility, Fit, and automatic spread eligibility. Both
 axes use one shared multiplier, so reaching the upper bound caps them together and, outside the
 intentional 1-pixel floor, preserves their configured proportion.
+`DocumentView` installs the resolved values on the content wrapper; rows inherit them through
+their inline gap and margin declarations. The leading inset in `core.css` gets the same vertical
+value through a separate property so a host's inset override does not change spacing between rows.
+Row tops and heights still come from the live DOM, including custom CSS.
 The default shell names its size container `pdfjs-viewer`; toolbar, sidebar, and popover behavior
 responds to the embedded viewer's dimensions rather than the page viewport. Short/narrow menus stay
 absolutely positioned inside that container. Top-layer dialog outer bounds remain viewport-based,

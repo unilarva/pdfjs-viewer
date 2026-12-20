@@ -165,7 +165,7 @@ test("row and page registration replaces mappings and exposes registered surface
   assert.throws(() => engine.registerPageSurface(3, 0, first.wrap, first.canvas));
 });
 
-test("measureRows caches tops and heights while applyScaledGaps updates rows", () => {
+test("measureRows caches tops and heights until either changes", () => {
   const engine = new PageLayoutEngine();
   engine.configureGaps(12, 16);
   engine.recordBasePageSize(600, 800);
@@ -195,9 +195,6 @@ test("measureRows caches tops and heights while applyScaledGaps updates rows", (
     "height-only changes invalidate the cached bounds",
   );
   assert.deepEqual(engine.rowBounds(1, 0)[2], { top: 270, bottom: 410 });
-  engine.applyScaledGaps(2);
-  assert.equal(rows[0].style.gap, "24px");
-  assert.equal(rows[0].style.margin, "0 auto 32px auto");
 });
 
 test("base and per-page geometry reject invalid values and replace repeated valid observations", () => {
