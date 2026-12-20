@@ -394,6 +394,7 @@ if (false) {
 }
 const loadOptions = {
   initialPage: 2,
+  initialPdfNamedDestination: "section:introduction",
   documentOptions: { httpHeaders: { Authorization: "Bearer test" } },
 } satisfies PdfjsViewerLoadOptions;
 const loadPromise: Promise<PdfjsViewerLoadResult> = typedViewer.load("/document.pdf", loadOptions);

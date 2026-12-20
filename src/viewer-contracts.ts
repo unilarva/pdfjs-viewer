@@ -1347,6 +1347,13 @@ export type PdfjsViewerPresentationModeResult =
 export interface PdfjsViewerLoadOptions {
   /** Initial 1-based page applied before the first render plan is computed. */
   readonly initialPage?: number;
+  /**
+   * Full PDF named destination to open before the first render plan, independent of
+   * the shareable prefix. The viewer aligns the page, not the intra-page point.
+   * A missing destination falls back to `initialPage` (or page 1). Omit to allow
+   * persisted navigation to take precedence over `initialPage`, or pass `null` to skip restoration.
+   */
+  readonly initialPdfNamedDestination?: string | null;
   /** PDF.js document options shallowly overriding constructor defaults for this load. */
   readonly documentOptions?: PdfjsViewerDocumentOptions;
 }

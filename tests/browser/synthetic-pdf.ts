@@ -11,6 +11,8 @@ export interface SyntheticPdfOptions {
   pageCrops?: Readonly<Record<number, readonly [number, number, number, number]>>;
   rotation?: number;
   userUnit?: number;
+  /** Named Fit destinations, keyed by complete destination name with 1-based page values. */
+  namedPages?: Readonly<Record<string, number>>;
   links?: readonly { target: number; kind: "named" | "numeric" | "reference" }[];
   annotationSubtype?: "Text" | "Widget";
   /** Emit a NoRotate free-text annotation and its explicit NoRotate popup. */
@@ -34,8 +36,11 @@ export function makeSyntheticPdf(options: SyntheticPdfOptions): Uint8Array {
   const noRotateStart = annotationStart + annotations.length;
   if (options.noRotateAnnotations) annotations.push(noRotateStart, noRotateStart + 1);
   const ocg = annotationStart + annotations.length;
+  const names = Object.entries(options.namedPages ?? { "section:two": pages.length > 1 ? 2 : 1 })
+    .map(([name, page]) => `${literal(name)} [${pages[page - 1]} 0 R /Fit]`)
+    .join(" ");
   const objects = [
-    `<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(section:two) [${pages[1] ?? pages[0]} 0 R /Fit]] >> >>${options.printHidden ? ` /OCProperties << /OCGs [${ocg} 0 R] /D << /Order [${ocg} 0 R] /ON [${ocg} 0 R] /AS [<< /Event /View /Category [/View] /OCGs [${ocg} 0 R] >> << /Event /Print /Category [/Print] /OCGs [${ocg} 0 R] >>] >> >>` : ""} >>`,
+    `<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [${names}] >> >>${options.printHidden ? ` /OCProperties << /OCGs [${ocg} 0 R] /D << /Order [${ocg} 0 R] /ON [${ocg} 0 R] /AS [<< /Event /View /Category [/View] /OCGs [${ocg} 0 R] >> << /Event /Print /Category [/Print] /OCGs [${ocg} 0 R] >>] >> >>` : ""} >>`,
     `<< /Type /Pages /Kids [${pages.map(id => `${id} 0 R`).join(" ")}] /Count ${pages.length} >>`,
   ];
   options.labels.forEach((label, index) => {

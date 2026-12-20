@@ -249,8 +249,8 @@ const result = await viewer.load("/documents/example.pdf", { initialPage: 2 });
 
 Constructor `defaultDocumentOptions` are copied as defaults for every load. Per-load
 `documentOptions` shallowly override them; a supplied `httpHeaders` object replaces default
-headers completely. `initialPage` belongs to that load only. Persisted navigation, when configured
-and available, takes precedence over `initialPage`.
+headers completely. `initialPage` and `initialPdfNamedDestination` belong to that load only.
+See [initial navigation](#initial-navigation) for precedence and fallbacks.
 
 The runtime uses the explicitly supplied `pdfjs-dist` display API. The viewer targets current
 evergreen Chromium, Firefox, and Safari/WebKit releases and continuously tests all three engines.
@@ -916,11 +916,26 @@ the hash as query-string-style parameters rather than manually concatenating it.
 
 ### Initial navigation
 
-During each `load()`, the viewer reads the navigation destination ID from `navigationState`,
-prepends `shareableNamedDestinationPrefix`, and resolves that PDF named destination before
-the initial render window is chosen. A valid persisted navigation destination takes precedence over
-that load's `initialPage`. If it cannot be resolved, the viewer clears its destination parameter
-when that viewer owns hash updates; unrelated hash parameters remain intact.
+Use the full PDF name to open a deep link without a separate navigation command after loading:
+
+```ts
+await viewer.load(pdfUrl, {
+  initialPdfNamedDestination: "section:introduction",
+  initialPage: 2,
+});
+```
+
+The named destination is resolved before the first render window is chosen. It aligns the page
+(or spread), not the point within the page, and does not change zoom or add a navigation history
+entry. Names are used as supplied and must not be blank. No shareable prefix or adapter is required.
+If the name cannot be resolved, loading continues with `initialPage` (or page 1 if omitted).
+
+When `initialPdfNamedDestination` is omitted, the viewer instead restores the ID from
+`navigationState`, using `shareableNamedDestinationPrefix` as before. A valid persisted
+destination takes precedence over `initialPage`; an unresolvable persisted ID is cleared when the
+viewer owns hash updates, without changing unrelated parameters. Pass `null` to skip restoration
+and start at `initialPage` or page 1. Neither a string nor `null` disables normal navigation-state
+synchronization after loading.
 
 The viewer builds its navigation-destination index from `pdf.getDestinations()`. It includes
 only PDF named destinations that start with `shareableNamedDestinationPrefix`, strips that
@@ -1032,7 +1047,7 @@ Useful methods include the following nonexhaustive selection:
 - `setTextSelectionMode(active)` enables or disables native PDF text selection;
 - `setScreenWakeLock(policy): void` validates and updates the selected Screen Wake Lock policy;
 - `setUiText(options)` replaces package-owned dynamic labels and formatters at runtime;
-- `load(source, { initialPage, documentOptions }?)` loads the first document or replaces the
+- `load(source, { initialPage, initialPdfNamedDestination, documentOptions }?)` loads the first document or replaces the
   current one using a URL, `Uint8Array`, `ArrayBuffer`, or typed source descriptor and returns a
   discriminated completion result; per-load document options shallowly override constructor
   `defaultDocumentOptions`;

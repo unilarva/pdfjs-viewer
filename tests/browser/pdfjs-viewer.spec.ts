@@ -8144,6 +8144,154 @@ for (const layout of ["single", "double", "book"] as const) {
   });
 }
 
+test("an explicit initial PDF named destination selects the first raster and does not carry over", async ({
+  page,
+}) => {
+  const result = await page.evaluate(async () => {
+    const rootEl = document.querySelector<HTMLElement>("#primary")!;
+    window.fixture.primary.destroy();
+    const { createViewer, makePdf } = window.fixture.pageSources;
+    const starts: unknown[] = [];
+    const viewer = createViewer({
+      rootEl,
+      ui: "headless",
+      pageLayout: "single",
+      features: { navigationHistory: true },
+      logger: entry => {
+        if (entry.event === "page-render-started") starts.push(entry.details?.pageNo);
+      },
+    });
+    const source = () => ({
+      type: "data" as const,
+      data: makePdf({
+        labels: Array.from({ length: 10 }, (_, index) => `Page ${index + 1}`),
+        namedPages: { " Chapter 8 ": 8 },
+      }),
+    });
+    const readyPages: number[] = [];
+    rootEl.addEventListener("pdf:ready", () => readyPages.push(viewer.state.currentPage));
+    try {
+      const loaded = await viewer.load(source(), {
+        initialPage: 3,
+        initialPdfNamedDestination: " Chapter 8 ",
+      });
+      const firstRaster = starts[0];
+      const canGoBack = viewer.state.canGoBack;
+      const invalid = ["", "  ", 3, {}].map(value => {
+        try {
+          void viewer.load(source(), { initialPdfNamedDestination: value as never });
+          return false;
+        } catch (error) {
+          return (
+            error instanceof TypeError &&
+            viewer.state.status === "ready" &&
+            viewer.state.currentPage === 8
+          );
+        }
+      });
+      const replaced = await viewer.load(source());
+      const missing = await viewer.load(source(), { initialPdfNamedDestination: "missing" });
+      return { loaded, replaced, missing, firstRaster, readyPages, canGoBack, invalid };
+    } finally {
+      viewer.destroy();
+    }
+  });
+  expect(result).toEqual({
+    loaded: { ok: true },
+    replaced: { ok: true },
+    missing: { ok: true },
+    firstRaster: 8,
+    readyPages: [8, 1, 1],
+    canGoBack: false,
+    invalid: [true, true, true, true],
+  });
+});
+
+test("initial destination precedence preserves opt-in and legacy persisted navigation", async ({
+  page,
+}) => {
+  const cases = await page.evaluate(async () => {
+    const rootEl = document.querySelector<HTMLElement>("#primary")!;
+    window.fixture.primary.destroy();
+    let id: string | null = null;
+    const writes: Array<string | null> = [];
+    const viewer = window.fixture.pageSources.createViewer({
+      rootEl,
+      ui: "default",
+      keyboard: { scope: "global" },
+      pageLayout: "single",
+      shareableNamedDestinationPrefix: "section:",
+      navigationState: {
+        readNavigationDestinationId: () => id,
+        writeNavigationDestinationId: value => {
+          writes.push(value);
+          id = value;
+        },
+      },
+    });
+    viewer.setActive(true);
+    const load = async (persisted: string, explicit?: string | null) => {
+      id = persisted;
+      writes.length = 0;
+      const result = await viewer.load("/fixture.pdf", {
+        initialPage: 3,
+        initialPdfNamedDestination: explicit,
+      });
+      return { result, page: viewer.state.currentPage, cleared: writes.includes(null) };
+    };
+    try {
+      return [
+        await load("two", "section:far"),
+        await load("two", "missing"),
+        await load("two", null),
+        await load("two"),
+        await load("missing"),
+      ];
+    } finally {
+      viewer.destroy();
+    }
+  });
+  expect(cases).toEqual([
+    { result: { ok: true }, page: 1, cleared: false },
+    { result: { ok: true }, page: 3, cleared: false },
+    { result: { ok: true }, page: 3, cleared: false },
+    { result: { ok: true }, page: 2, cleared: false },
+    { result: { ok: true }, page: 3, cleared: true },
+  ]);
+});
+
+test("replacement supersedes an unresolved initial PDF named destination", async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const viewer = window.fixture.primary;
+    await viewer.setPageLayout("single");
+    const root = document.querySelector("#primary")!;
+    const ready: number[] = [];
+    root.addEventListener("pdf:ready", () => ready.push(viewer.state.currentPage));
+    const gate = window.fixture.pageSources.gateNextNamedDestination([8, { name: "Fit" }]);
+    const first = viewer.load("/queue-fixture.pdf", { initialPdfNamedDestination: "section:old" });
+    try {
+      await gate.entered;
+      const replacement = await viewer.load("/queue-fixture.pdf", {
+        initialPage: 4,
+        initialPdfNamedDestination: null,
+      });
+      gate.release();
+      await new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      return { first: await first, replacement, ready, current: viewer.state.currentPage };
+    } finally {
+      gate.release();
+    }
+  });
+  expect(result).toEqual({
+    first: { ok: false, reason: "cancelled", cause: "superseded" },
+    replacement: { ok: true },
+    ready: [4],
+    current: 4,
+  });
+});
+
 test("closing during initial surface mounting releases rendering admission for the next load", async ({
   page,
 }) => {

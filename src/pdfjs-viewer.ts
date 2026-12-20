@@ -267,6 +267,11 @@ import {
 } from "./pdfjs-viewer-runtime.js";
 
 type ViewerWindow = Window & typeof globalThis;
+type InitialLoadNavigation = {
+  page: number | undefined;
+  destination: { name: string; fromState: boolean } | null;
+};
+
 type LoadAttempt = {
   readonly requestGeneration: number;
   readonly promise: Promise<PdfjsViewerLoadResult>;
@@ -693,7 +698,6 @@ export class PdfjsViewer {
   // --- Destination navigation and persisted anchors ---
 
   // Applied before the first render window is computed.
-  #pendingInitialPage: number | null = null;
   #pendingNavTargetPage: number | null = null;
   #unpublishedNavigation: Readonly<{
     target: NavigationTarget;
@@ -712,8 +716,6 @@ export class PdfjsViewer {
   #navigationState: PdfjsViewerNavigationStateAdapter | null = null;
 
   // Resolved before the initial render window is computed.
-  #pendingInitialPdfNamedDestination: string | null = null;
-  #pendingInitialResolvedDestination: { pageNo: number; yRatio?: number } | null = null;
   // --- Zoom sessions and gesture state ---
 
   #zoomMinScale: number = 0.2;
@@ -1821,8 +1823,9 @@ export class PdfjsViewer {
    * Replaces the current document while preserving this viewer and its UI.
    *
    * Any active load, render, search index, outline build, or navigation is
-   * cancelled before the replacement starts. A persisted navigation destination
-   * is read for every load and takes precedence over that call's `initialPage`.
+   * cancelled before the replacement starts. An explicit `initialPdfNamedDestination`
+   * overrides persisted navigation for this load; otherwise the persisted destination
+   * takes precedence over `initialPage`.
    * State is updated before direct, non-bubbling ready/error events; the returned
    * promise settles after the corresponding event handler has run.
    *
@@ -1840,15 +1843,25 @@ export class PdfjsViewer {
       throw new TypeError("PdfjsViewer: load options must be an object when provided");
     }
     for (const key of Object.keys(options)) {
-      if (key !== "initialPage" && key !== "documentOptions") {
+      if (
+        key !== "initialPage" &&
+        key !== "initialPdfNamedDestination" &&
+        key !== "documentOptions"
+      ) {
         throw new TypeError(`PdfjsViewer: unknown load option ${JSON.stringify(key)}`);
       }
     }
-    if (
-      options.initialPage !== undefined &&
-      (!Number.isSafeInteger(options.initialPage) || options.initialPage < 1)
-    ) {
+    const { initialPage, initialPdfNamedDestination } = options;
+    if (initialPage !== undefined && (!Number.isSafeInteger(initialPage) || initialPage < 1)) {
       throw new RangeError("PdfjsViewer: load.initialPage must be a positive safe integer");
+    }
+    if (
+      initialPdfNamedDestination != null &&
+      (typeof initialPdfNamedDestination !== "string" || !initialPdfNamedDestination.trim())
+    ) {
+      throw new TypeError(
+        "PdfjsViewer: load.initialPdfNamedDestination must be a non-blank string or null",
+      );
     }
     validateDocumentOptions(options.documentOptions);
     const normalizedSource = normalizePdfSource(source);
@@ -1866,7 +1879,8 @@ export class PdfjsViewer {
     void this.#runLoadRequest(
       attempt,
       normalizedSource,
-      options.initialPage ?? null,
+      initialPage,
+      initialPdfNamedDestination,
       documentOptions,
     );
     return attempt.promise;
@@ -5844,7 +5858,8 @@ export class PdfjsViewer {
   async #runLoadRequest(
     attempt: LoadAttempt,
     source: NormalizedPdfSource,
-    initialPage: number | null,
+    initialPage: number | undefined,
+    initialPdfNamedDestination: string | null | undefined,
     documentOptions: PdfjsViewerDocumentOptions,
   ): Promise<void> {
     try {
@@ -5858,17 +5873,28 @@ export class PdfjsViewer {
       this.#pdfUrl = source.type === "url" ? source.url : null;
       this.#pdfFilename = source.filename;
       this.#syncDownloadControl();
-      this.#pendingInitialPage = initialPage;
-      this.#pendingInitialResolvedDestination = null;
-      this.#pendingInitialPdfNamedDestination = null;
-      if (this.#shareableNamedDestinationPrefix && this.#navigationState) {
+      let destination: InitialLoadNavigation["destination"] = null;
+      if (initialPdfNamedDestination != null) {
+        destination = { name: initialPdfNamedDestination, fromState: false };
+      } else if (
+        initialPdfNamedDestination === undefined &&
+        this.#shareableNamedDestinationPrefix &&
+        this.#navigationState
+      ) {
         const navigationDestinationId = this.#navigationState.readNavigationDestinationId()?.trim();
         if (navigationDestinationId) {
-          this.#pendingInitialPdfNamedDestination = `${this.#shareableNamedDestinationPrefix}${navigationDestinationId}`;
+          destination = {
+            name: this.#shareableNamedDestinationPrefix + navigationDestinationId,
+            fromState: true,
+          };
         }
       }
+      if (!this.#isCurrentLoadAttempt(attempt)) return;
 
-      const result = await this.#load(source, documentOptions, attempt);
+      const result = await this.#load(source, documentOptions, attempt, {
+        page: initialPage,
+        destination,
+      });
       if (result) this.#settleLoadAttempt(attempt, result);
     } catch (error) {
       const result = await this.#failLoadAttempt(attempt, error, this.#documentGeneration);
@@ -5919,11 +5945,14 @@ export class PdfjsViewer {
    *
    * @param source - URL or in-memory PDF data.
    * @param documentOptions - Safe PDF.js document initialization options.
+   * @param attempt - Admitted load whose result is being prepared.
+   * @param initialNavigation - This load's page fallback and optional named destination.
    */
   async #load(
     source: NormalizedPdfSource,
     documentOptions: PdfjsViewerDocumentOptions,
     attempt: LoadAttempt,
+    initialNavigation: InitialLoadNavigation,
   ): Promise<PdfjsViewerLoadResult | null> {
     validateDocumentOptions(documentOptions);
     this.#activeDocumentOptions = {
@@ -6094,7 +6123,7 @@ export class PdfjsViewer {
       // admit raster work or pin readiness to that provisional scroll position.
       const initialAdmission = this.#documentRenderer.suspendAdmission();
       try {
-        await this.#afterPdfLoaded(pdf, generation);
+        await this.#afterPdfLoaded(pdf, generation, initialNavigation);
       } finally {
         this.#documentRenderer.resumeAdmission(initialAdmission.token);
       }
@@ -6204,7 +6233,11 @@ export class PdfjsViewer {
    *  - Trigger initial rendering.
    *  - Trigger responsive rendering through the constructor-owned listeners.
    */
-  async #afterPdfLoaded(pdf: PDFJS.PDFDocumentProxy, generation: number): Promise<void> {
+  async #afterPdfLoaded(
+    pdf: PDFJS.PDFDocumentProxy,
+    generation: number,
+    initialNavigation: InitialLoadNavigation,
+  ): Promise<void> {
     if (!this.#isCurrentDocument(pdf, generation)) return;
 
     this.#navigationControls?.setPageCount(pdf.numPages);
@@ -6213,15 +6246,17 @@ export class PdfjsViewer {
     const preferredLayout = await this.#readPreferredLayout(pdf, generation);
     if (!this.#isCurrentDocument(pdf, generation)) return;
 
-    // Resolve an optional persisted navigation ID through its full PDF named destination.
-    await this.#resolvePendingInitialNavigationDestination(pdf, generation);
+    const destinationPage = initialNavigation.destination
+      ? await this.#resolveInitialNavigationDestination(
+          pdf,
+          generation,
+          initialNavigation.destination,
+        )
+      : null;
     if (!this.#isCurrentDocument(pdf, generation)) return;
 
-    const initialReferencePage = this.#clamp(
-      this.#pendingInitialResolvedDestination?.pageNo ?? this.#pendingInitialPage ?? 1,
-      1,
-      pdf.numPages,
-    );
+    const initialPage = destinationPage ?? initialNavigation.page;
+    const initialReferencePage = this.#clamp(initialPage ?? 1, 1, pdf.numPages);
     const pageUsage = this.#documentPageUsage;
     if (!pageUsage) return;
     const firstUses = await this.#acquirePageUses(pageUsage, [initialReferencePage]);
@@ -6262,8 +6297,6 @@ export class PdfjsViewer {
       for (const use of uses) use.release();
     }
     if (!this.#isCurrentDocument(pdf, generation)) return;
-    const skipInitialScroll =
-      this.#pendingInitialPage != null || this.#pendingInitialResolvedDestination != null;
     this.#applyViewResult(
       this.#documentView.beginDocument({
         pageCount: pdf.numPages,
@@ -6272,7 +6305,7 @@ export class PdfjsViewer {
         fitReferencePage: initialReferencePage,
         preferredLayout: preferredLayout?.viewerPageLayout ?? null,
         preferredPrintLayout: preferredLayout?.printPreference ?? null,
-        skipInitialScroll,
+        skipInitialScroll: initialPage != null,
       }),
     );
     this.#lastObservedScrollTop = this.#docContainerEl.scrollTop;
@@ -6291,7 +6324,14 @@ export class PdfjsViewer {
     );
     if (!this.#isCurrentDocument(pdf, generation)) return;
     this.#documentView.measureRows();
-    this.#applyPendingInitialNavigation();
+    if (initialPage != null) {
+      // Align the target row without animation before allowing the first raster work.
+      this.#scrollToPage(initialReferencePage, false, false);
+      if (!this.#isCurrentDocument(pdf, generation)) return;
+      const row = this.#documentView.rowIndexForPage(initialReferencePage) ?? 0;
+      this.#syncPageControls(this.#documentView.rows[row]?.[0] ?? initialReferencePage, row);
+    }
+    this.#reconcileRendering();
 
     // Start optional background feature preparation and kick off rendering.
     if (
@@ -7413,38 +7453,6 @@ export class PdfjsViewer {
     );
   }
 
-  /** Applies admitted load navigation before the first render reconciliation. */
-  #applyPendingInitialNavigation(): void {
-    if (this.#pendingInitialResolvedDestination != null && this.#documentView.pageCount > 0) {
-      const { pageNo } = this.#pendingInitialResolvedDestination;
-      this.#pendingInitialResolvedDestination = null;
-      this.#pendingInitialPage = null;
-
-      const targetPage = this.#clamp(pageNo, 1, this.#documentView.pageCount);
-
-      // Initial URL anchor navigation keeps the exact spot sticky, but scrolls
-      // only the full page into view just like outline clicks do.
-      this.#scrollToPage(targetPage, false, false);
-
-      const idx = this.#documentView.rowIndexForPage(targetPage) ?? 0;
-      const firstPageInRow = this.#documentView.rows[idx]?.[0] ?? targetPage;
-      this.#syncPageControls(firstPageInRow, idx);
-    } else if (this.#pendingInitialPage != null && this.#documentView.pageCount > 0) {
-      const target = this.#clamp(this.#pendingInitialPage, 1, this.#documentView.pageCount);
-      this.#pendingInitialPage = null;
-
-      // Jump without animation. This will influence which pages get rendered first.
-      this.#scrollToPage(target, false, false);
-
-      // Best-effort UI sync (scroll handler will also run).
-      const idx = this.#documentView.rowIndexForPage(target) ?? 0;
-      const firstPageInRow = this.#documentView.rows[idx]?.[0] ?? target;
-      this.#syncPageControls(firstPageInRow, idx);
-    }
-
-    this.#reconcileRendering();
-  }
-
   /** Coordinates independent annotation and text owners for one committed output. */
   async #presentRenderedPage(context: Readonly<RenderPresentationContext>): Promise<void> {
     await settleIndependentPresentations(
@@ -8355,51 +8363,32 @@ export class PdfjsViewer {
     );
   }
 
-  /** Resolves a navigation adapter's initial PDF named destination for the current document. */
-  async #resolvePendingInitialNavigationDestination(
+  /** Selects the named spot for sharing and returns its page for initial layout. */
+  async #resolveInitialNavigationDestination(
     pdf: PDFJS.PDFDocumentProxy,
     generation: number,
-  ): Promise<void> {
-    if (!this.#pendingInitialPdfNamedDestination) return;
-
-    const pdfNamedDestination = this.#pendingInitialPdfNamedDestination;
-    this.#pendingInitialPdfNamedDestination = null;
-
+    destination: NonNullable<InitialLoadNavigation["destination"]>,
+  ): Promise<number | null> {
     const pageUsage = this.#documentPageUsage;
-    if (!pageUsage) return;
-    const resolved = await resolvePdfDestinationValue(
-      pdf,
-      pdfNamedDestination,
-      pageUsage,
-      this.#documentView.rotation,
+    if (!pageUsage) return null;
+    const resolved = await this.#waitForDocumentValue(
+      resolvePdfDestinationValue(pdf, destination.name, pageUsage, this.#documentView.rotation),
+      this.#documentLifetime.signal,
     );
-    if (!this.#isCurrentDocument(pdf, generation)) return;
-    if (!resolved) {
-      // If the URL requested an anchor that does not exist in this document,
-      // clear it so sharing the URL doesn't point to a non-existent location.
-      if (this.#navigationState && this.#canWriteNavigationState()) {
-        this.#navigationState.writeNavigationDestinationId(null);
-      }
-      return;
+    if (!this.#isCurrentDocument(pdf, generation)) return null;
+    const page = resolved ? resolved.pageIndex + 1 : 0;
+    if (!resolved || !Number.isInteger(page) || page < 1 || page > pdf.numPages) {
+      if (destination.fromState && this.#canWriteNavigationState())
+        this.#navigationState?.writeNavigationDestinationId(null);
+      return null;
     }
 
-    const pageNo = resolved.pageIndex + 1;
-    const yRatio =
-      resolved.yRatio != null && isFinite(resolved.yRatio) ? this.#clamp(resolved.yRatio, 0, 1) : 0;
-
-    this.#pendingInitialResolvedDestination = {
-      pageNo,
-      yRatio: resolved.yRatio,
-    };
     this.#documentNavigation.selectResolvedDestination(
       this.#navigationHost(),
-      {
-        pageNo,
-        yRatio,
-        xRatio: resolved.xRatio,
-      },
-      pdfNamedDestination,
+      { pageNo: page, yRatio: resolved.yRatio ?? 0, xRatio: resolved.xRatio },
+      destination.name,
     );
+    return page;
   }
 
   // --- Keyboard routing ---
