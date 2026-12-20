@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test, type Page } from "@playwright/test";
+import { makeSyntheticPdf } from "./synthetic-pdf";
 
 const wrapper = '#detail-viewer .pdf-page[data-page="1"]';
 const detail = `${wrapper} canvas.pdf-detail-canvas`;
@@ -146,10 +147,30 @@ async function checkCrop(page: Page, rotation = 0): Promise<void> {
   await expect(page.locator(detail)).toHaveAttribute("aria-hidden", "true");
 }
 
+async function loadCompactDetailFixture(
+  page: Page,
+  labels: string[],
+  memoryLimitMiB = 16,
+): Promise<void> {
+  // Keep the zoom and DPR coverage without forcing headless Firefox to composite
+  // full letter-sized pages at high zoom. The viewer's canvas limits do not bound
+  // the browser's own paint surfaces.
+  await page.route("/detail-geometry.pdf", route =>
+    route.fulfill({
+      contentType: "application/pdf",
+      body: Buffer.from(makeSyntheticPdf({ labels, crop: [0, 500, 256, 792] })),
+    }),
+  );
+  await page.evaluate(
+    memoryLimitMiB => window.fixture.createDetailViewer(memoryLimitMiB, "/detail-geometry.pdf"),
+    memoryLimitMiB,
+  );
+}
+
 test("@mobile detail crops improve constrained bases at fractional high zoom and follow scrolling and rotation", async ({
   page,
 }, testInfo) => {
-  await page.evaluate(() => window.fixture.createDetailViewer());
+  await loadCompactDetailFixture(page, ["Detail geometry"]);
   await zoom(page);
   await checkCrop(page);
   const previous = await page.locator(detail).elementHandle();
@@ -173,11 +194,8 @@ test("@mobile detail crops improve constrained bases at fractional high zoom and
     .toBe(90);
   await checkCrop(page, 90);
   const maximum = testInfo.project.name.startsWith("mobile-") ? 16 : 32;
-  await page.evaluate(maximum => window.fixture.detailViewer!.zoomTo(maximum), maximum);
-  await expect
-    .poll(() => page.evaluate(() => window.fixture.detailViewer!.state.scale))
-    .toBe(maximum);
-  await expect(page.locator(detail)).toHaveCount(1);
+  await zoom(page, maximum);
+  expect(await page.evaluate(() => window.fixture.detailViewer!.state.scale)).toBe(maximum);
   await checkCrop(page, 90);
 });
 
@@ -305,9 +323,10 @@ test("@mobile detail does not duplicate separately presented annotation appearan
 test("@mobile fractional high zoom settles at clipped page edges without cancellation churn", async ({
   page,
 }) => {
-  await page.evaluate(() => window.fixture.createDetailViewer());
+  await loadCompactDetailFixture(page, ["Clipped edges"]);
   const start = await page.evaluate(() => window.fixture.logs.length);
-  for (const scale of [2.375, 7.333333333333333, 15.875]) {
+  // The compact page must exceed the base canvas limits even at desktop DPR 1.
+  for (const scale of [4.125, 7.333333333333333, 15.875]) {
     await zoom(page, scale);
     await page
       .locator(wrapper)
@@ -326,7 +345,7 @@ test("@mobile fractional high zoom settles at clipped page edges without cancell
 test("@mobile detail regions follow spreads, resizing and presentation transitions", async ({
   page,
 }) => {
-  await page.evaluate(() => window.fixture.createDetailViewer());
+  await loadCompactDetailFixture(page, ["Spread page 1", "Spread page 2"]);
   await zoom(page);
   await page.evaluate(() => window.fixture.detailViewer!.setPageLayout("double"));
   await zoom(page);
@@ -351,7 +370,7 @@ test("@mobile detail regions follow spreads, resizing and presentation transitio
 test("@mobile details are unnecessary at native resolution and obey a constrained shared memory profile", async ({
   page,
 }) => {
-  await page.evaluate(() => window.fixture.createDetailViewer(8));
+  await loadCompactDetailFixture(page, ["Constrained memory"], 8);
   await page.evaluate(() => window.fixture.detailViewer!.zoomTo(0.5));
   await waitForBaseCommit(page, 0.5);
   await expect(page.locator(detail)).toHaveCount(0);
@@ -424,7 +443,7 @@ test("@mobile a tight memory profile retains its base fallback without oversized
   page,
 }) => {
   // Public rendering profiles clamp the main memory budget to at least 5 MiB.
-  await page.evaluate(() => window.fixture.createDetailViewer(5));
+  await loadCompactDetailFixture(page, ["Base fallback"], 5);
   await page.evaluate(() => window.fixture.detailViewer!.zoomTo(12.375));
   await waitForBaseCommit(page, 12.375);
   await expect(page.locator(`${wrapper} canvas:not(.pdf-detail-canvas)`)).toBeVisible();
@@ -453,7 +472,7 @@ test.describe("high-DPR detail geometry", () => {
   test.use({ deviceScaleFactor: 2 });
 
   test("@mobile fractional crops remain aligned on a high-DPR viewport", async ({ page }) => {
-    await page.evaluate(() => window.fixture.createDetailViewer());
+    await loadCompactDetailFixture(page, ["High-DPR geometry"]);
     await page.locator("#detail-viewer").evaluate(host => {
       (host as HTMLElement).style.width = "300px";
     });

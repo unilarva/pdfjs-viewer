@@ -9258,7 +9258,14 @@ test.describe("@mobile mobile embedded viewer behavior", () => {
   test("uses touch-derived mobile zoom bounds without changing the user agent", async ({
     page,
   }) => {
-    await page.evaluate(() => window.fixture.primary.zoomTo(100));
+    await page.evaluate(async () => {
+      const { primary, pageSources } = window.fixture;
+      // This checks the zoom limit, not Firefox's ability to paint a large page at that limit.
+      const pdf = pageSources.makePdf({ labels: ["Mobile zoom"], crop: [0, 500, 256, 792] });
+      const result = await primary.load(pdf);
+      if (!result.ok) throw new Error("Mobile zoom fixture failed to load");
+      primary.zoomTo(100);
+    });
     await expect.poll(() => page.evaluate(() => window.fixture.primary.state.scale)).toBe(16);
   });
 
