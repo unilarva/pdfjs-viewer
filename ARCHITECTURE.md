@@ -1,11 +1,9 @@
 # `@unilarva/pdfjs-viewer` Architecture And Maintenance Guide
 
-This guide is the source of truth for module status, ownership boundaries, dependency
-direction, lifecycle ordering, and cross-owner procedures in
-`@unilarva/pdfjs-viewer`. It is maintainer documentation, not a replacement for the
-public API reference. The current boundaries are intentional. Changes must preserve
-cohesive ownership, lifecycle safety, and dependency direction as defined below. File
-size alone is not a reason to move code.
+This guide explains ownership boundaries, dependency direction, and the procedures that
+span multiple owners in `@unilarva/pdfjs-viewer`. Start with the [lifecycle map](#lifecycle-hierarchy)
+to decide which lifetime owns a resource and what must settle before it can be released.
+This is maintainer documentation, not a public API reference or a source-file inventory.
 
 Consumer documentation starts in [`README.md`](./README.md), with integration and API
 details in [`USAGE.md`](./USAGE.md) and UI contracts in
@@ -13,18 +11,24 @@ details in [`USAGE.md`](./USAGE.md) and UI contracts in
 this guide and [`DEVICE-COMPATIBILITY.md`](./DEVICE-COMPATIBILITY.md), so documentation
 links remain available to consumers of an installed release.
 
-Every emitted TypeScript module has module-level TSDoc that states its role in this
-architecture and links back here. When a header and this guide disagree,
-update the implementation as needed and make this guide authoritative rather than
-inventing a second boundary in module prose.
+Every emitted TypeScript module has module-level TSDoc for its local role and audience.
+Use the headers to find implementation owners and this guide to understand their shared
+invariants. Keep both consistent with the implementation when moving a boundary.
 
 ## Contents
 
+- [Lifecycle Hierarchy](#lifecycle-hierarchy)
 - [Module Status And Audience](#module-status-and-audience)
 - [Dependency Direction](#dependency-direction)
+  - [Runtime And Browser Context](#runtime-and-browser-context)
+  - [View, Page Sources, And Raster Work](#view-page-sources-and-raster-work)
+  - [Navigation, Search, And Input](#navigation-search-and-input)
+  - [Document Content And Its Presenters](#document-content-and-its-presenters)
+  - [Print Jobs And Browser Handoff](#print-jobs-and-browser-handoff)
   - [Extensible Public Contracts](#extensible-public-contracts)
   - [UI And Stylesheet Ownership](#ui-and-stylesheet-ownership)
-- [Lifecycle Hierarchy](#lifecycle-hierarchy)
+- [Lifecycle Details](#lifecycle-details)
+  - [Viewer Setup And Shutdown](#viewer-setup-and-shutdown)
   - [Screen Wake Lock](#screen-wake-lock)
   - [State And Document Teardown](#state-and-document-teardown)
   - [Download](#download)
@@ -52,111 +56,59 @@ inventing a second boundary in module prose.
 - [Development And Contributing](#development-and-contributing)
 - [Mechanical Guardrails](#mechanical-guardrails)
 
+## Lifecycle Hierarchy
+
+1. **Viewer:** Construction is document-free; the viewer starts `closed`. The facade and
+   viewer `LifecycleScope` own [setup and shutdown](#viewer-setup-and-shutdown), including
+   control bindings, listeners, observers, and runtime registration. Close and replacement
+   leave this lifetime intact; `destroy()` ends it.
+2. **Load request:** Each admitted `load()` advances the request identity and settles its public
+   result exactly once. The latest request wins; an older in-flight request settles as cancelled
+   with a specific cause and cannot publish its proxy, state, or error into a successor.
+3. **Document:** Each admitted document owns its layout, models, preparation, interaction,
+   and scheduled callbacks until close, replacement, or destroy. The facade invalidates
+   publication before [draining the old document](#state-and-document-teardown).
+4. **Render operation:** `DocumentRenderer` owns the render-document identity; its private
+   `RenderScheduler` owns per-page commit authority and physical concurrency accounting.
+   [Cancellation](#rendering-and-presentation-lifecycle) revokes commit authority immediately,
+   but the exact operation still counts against concurrency and retains physical resources
+   until settlement. Replacement work can start when its capacity and surface checks pass.
+
 ## Module Status And Audience
 
 The package `exports` map exposes only the package root, `core.css`, `default-ui.css`, and
 `package.json`. Consumers import supported runtime values and types from
 `@unilarva/pdfjs-viewer`; emitted internal files are not supported subpath APIs.
 
-Consumer-facing source modules contribute package-root API:
+A symbol is part of the supported root API only if `src/index.ts` explicitly exports it.
+Use `dist/index.d.ts` to inspect the installed release's root declarations. The
+non-bundled build also emits implementation modules: emission, an exported declaration
+in an internal file, or a direct source import in a package test does not grant public
+status. Internal exports serve other modules or intentional test seams; constructor-local
+contracts stay file-local.
 
-| Module                         | Consumer role                                                                                                                                                                     |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `index.ts`                     | Sole public TypeScript entry point and explicit re-export allowlist.                                                                                                              |
-| `pdfjs-viewer.ts`              | Stateful `PdfjsViewer` facade and cross-owner lifecycle coordination.                                                                                                             |
-| `pdfjs-viewer-runtime.ts`      | Explicit PDF.js display-module identity, worker ownership, viewer registration, and structured logger contracts.                                                                  |
-| `pdfjs-version-policy.ts`      | Frozen exact qualified PDF.js release set and public runtime admission policy.                                                                                                    |
-| `default-ui.ts`                | Pure deterministic `renderPdfjsViewerUi` markup rendering plus generated-shell semantic text metadata/refresh ownership; re-exports UI normalization for existing direct imports. |
-| `hash-navigation-state.ts`     | `createHashNavigationStateAdapter` for URL-hash persistence.                                                                                                                      |
-| `device-compatibility.ts`      | Generic browser/device classification, package defaults, deterministic rule resolution, and public compatibility contracts.                                                       |
-| `native-print-capabilities.ts` | Mechanical controlled-print capability checks and native-dialog guidance over resolved device compatibility.                                                                      |
-| `pdf-date.ts`                  | Public pure human-readable PDF-date projection that preserves source wall time and timezone offset.                                                                               |
-| `print-sheet-planner.ts`       | Canonical `parsePrintPageRanges` implementation plus private print-planning helpers.                                                                                              |
-| `viewer-contracts.ts`          | Authoritative public viewer options, state, event, result, UI hook, and styling contracts.                                                                                        |
-
-All other source modules are private implementation details for package maintainers:
-
-| Module                                 | Private responsibility                                                                                                                                                                  |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `document-renderer.ts`                 | Complete active-document raster lifecycle and output ownership.                                                                                                                         |
-| `document-fonts.ts`                    | Document-scoped native font aliases, render-context adaptation, and delayed disposal after raster settlement.                                                                           |
-| `truetype-grid-fitting.ts`             | Validated SFNT cloning with TrueType grid fitting inhibited; unsupported fonts stay on PDF.js's native path.                                                                            |
-| `detail-render-planner.ts`             | Pure padded CSS-space crop geometry and per-canvas, hard-memory raster fitting.                                                                                                         |
-| `generated-ui-options.ts`              | Immutable generated-UI labels, formatters, controls, validation helpers, and shared UI-text/render-option normalization.                                                                |
-| `document-thumbnails.ts`               | Complete demand-driven thumbnail DOM, raster, cache, and presentation ownership.                                                                                                        |
-| `thumbnail-render-planner.ts`          | Pure thumbnail candidate ordering, eviction ordering, viewport distance, and raster budgeting.                                                                                          |
-| `document-page-usage.ts`               | Document-scoped shared PDF.js page-proxy acquisition and cleanup ownership.                                                                                                             |
-| `pdfjs-compatibility.ts`               | Qualified-contract diagnostics, narrow API-shape adapters, workerPort compatibility, and exact render-task mechanics.                                                                   |
-| `raster-work-coordinator.ts`           | Primary/background/exclusive raster priority arbitration.                                                                                                                               |
-| `print-route.ts`                       | Pure explicit-mode decision boundary shared by setup ownership, UI action, state, and public printing.                                                                                  |
-| `render-scheduler.ts`                  | Renderer-internal queue, operation, task, and resource transitions.                                                                                                                     |
-| `render-planner.ts`                    | Pure visible-first raster-memory planning.                                                                                                                                              |
-| `rendering-profiles.ts`                | Pure profile defaults, validation, merging, and selection.                                                                                                                              |
-| `page-layout-engine.ts`                | CSS-space page topology, geometry, surface registry, and exact leases.                                                                                                                  |
-| `document-search.ts`                   | Atomic immutable document text index and query model.                                                                                                                                   |
-| `document-information.ts`              | Atomic normalized metadata, permissions, identifiers, and document-capability model.                                                                                                    |
-| `document-attachments.ts`              | Atomic normalized embedded-file metadata and transient lazy attachment-byte reads.                                                                                                      |
-| `document-attachments-presentation.ts` | Attachment-view preparation handoff, safe DOM, download interaction, and reset.                                                                                                         |
-| `document-layers.ts`                   | Display-intent optional-content configuration, detached tree, immutable revisions, and atomic mutation ownership.                                                                       |
-| `layer-page-dependencies.ts`           | Atomic caller-attested complete OCG page-dependency maps and conservative affected-page unions.                                                                                         |
-| `document-page-overlays.ts`            | Document-scoped consumer DOM registration, PDF viewport positioning, geometry callbacks, and disposal.                                                                                  |
-| `document-layers-presentation.ts`      | Nested accessible layer controls, loading/empty/error/reset state, delegated mutation, and focus retention.                                                                             |
-| `document-outline-presentation.ts`     | Outline-view handoff, DOM, filtering, active selection, focus, reveal, scrolling, and reset.                                                                                            |
-| `document-form-state.ts`               | Loaded form baselines, logical bindings, storage translation, dirty/revision state, reset, snapshots, and revision-aware export queue.                                                  |
-| `document-presentation.ts`             | Separate AcroForm/annotation and pure-XFA page presentation branches, exact output identity, interaction, and teardown.                                                                 |
-| `document-xfa-print.ts`                | Immutable pure-XFA print-preparation page, viewport, and value boundary.                                                                                                                |
-| `catalog-page-layout.ts`               | Sole pure interpretation of PDF.js catalog PageLayout into viewer topology and print preference.                                                                                        |
-| `document-print.ts`                    | Complete document print-job, print-intent render, scratch/encoded resource, cancellation, and invocation-transfer owner.                                                                |
-| `native-print-coordinator.ts`          | One window-scoped system print-dialog lease and post-invocation print-root/Blob lifetime owner.                                                                                         |
-| `print-permission.ts`                  | Common PDF print-permission interpretation for every print entry point and state.                                                                                                       |
-| `xfa-value-snapshot.ts`                | Pure XFA fake-DOM copying, field-default discovery, and job-start structural value snapshots.                                                                                           |
-| `document-text-presentation.ts`        | Package adapters around runtime PDF.js `TextLayer`, exact text mappings/highlights, logical selection, containment, and zoom restoration.                                               |
-| `document-view.ts`                     | Complete active-document canonical view, layout, and surface owner.                                                                                                                     |
-| `viewer-fullscreen.ts`                 | Exact-root standard Fullscreen API capability, command, reconciliation, and listener owner.                                                                                             |
-| `viewer-screen-wake-lock.ts`           | Viewer-lifetime browser Screen Wake Lock mechanics, exact sentinel ownership, serialized pending acquisition, release observation, and cleanup; no PDF.js dependency.                   |
-| `presentation-input.ts`                | Presentation-only overlay timing, keyboard, wheel, tap-zone, swipe/fling, and control long-press arbitration.                                                                           |
-| `boundary-control-press.ts`            | Shared boundary-button primary-pointer admission, movement cancellation, long-press timing, synthetic-click suppression, and reset ownership.                                           |
-| `document-location.ts`                 | Immutable normalized baseline rendered-page locations, validation/equality, and viewer-rotation conversion.                                                                             |
-| `document-text-geometry.ts`            | Pure endpoint ordering, page partitioning, and linear rectangle merging.                                                                                                                |
-| `text-content-policy.ts`               | Shared PDF.js text-content extraction parameters.                                                                                                                                       |
-| `document-navigation.ts`               | Detached outline/destination model, selection, and persistence policy.                                                                                                                  |
-| `document-navigation-history.ts`       | Bounded transactional document-local Back/Forward stacks.                                                                                                                               |
-| `pdf-destinations.ts`                  | PDF destination normalization and annotation URL safety helpers.                                                                                                                        |
-| `text-matching.ts`                     | Shared Unicode-aware matching policy.                                                                                                                                                   |
-| `lifecycle-scope.ts`                   | Viewer/document callback, timer, frame, listener, and cleanup lifetime.                                                                                                                 |
-| `pointer-scroll.ts`                    | Mouse-drag, fling, and middle-mouse gesture state.                                                                                                                                      |
-| `zoom-gesture.ts`                      | Complete transient zoom input-session owner: wheel, pinch, and one-finger drag state, RAF/timer coalescing, anchors, transforms, touch lock, and semantic commit requests.              |
-| `document-progress-feedback.ts`        | Optional native document-progress DOM and transition timer state.                                                                                                                       |
-| `viewer-options.ts`                    | Constructor option validation and immutable normalization.                                                                                                                              |
-| `viewer-ui-discovery.ts`               | Direct-binding and stable-selector resolution into one DOM contract.                                                                                                                    |
-| `viewer-navigation-controls.ts`        | Toolbar page and history bindings, control-local input and press state, navigation commands, and DOM projection.                                                                        |
-| `viewer-control-state.ts`              | Shared DOM readiness and visibility helpers, including focus-safe button disabling.                                                                                                     |
-| `viewer-dialog.ts`                     | Shared native-modal backdrop dismissal, opener restoration, and listener lifetime.                                                                                                      |
-| `viewer-document-information.ts`       | Generated default-UI document-information handoff, safe DOM projection, stale-result rejection, and reset.                                                                              |
-| `viewer-print-setup.ts`                | One generated/custom print-dialog listener lifetime, control normalization, latest-wins preflight, localized feedback, disclosure, cancellation, and cached no-work text refresh owner. |
-| `viewer-panels.ts`                     | Sidebar and toolbar-popover state, overlay policy, dismissal, accessibility, focus, and listeners.                                                                                      |
-
-Private modules are emitted because the build is intentionally non-bundled. Emission,
-exported declarations inside a private file, or direct source imports in package tests do
-not make a module a consumer API. A consumer-facing symbol becomes supported only through
-an explicit re-export from `index.ts` and the package `exports` map. Within private modules,
-declarations remain exported only when another source module or an intentional architectural
-test seam imports them; constructor-local contracts stay file-local.
+In a source checkout, `scripts/source-entries.mjs` lists the explicit build entries and
+the source modules contributing to the root API. It derives the private emitted set and
+records the expected root runtime and type exports for validation. For a new source file,
+update the manifest and its module header; change the public allowlists only for an
+intentional API addition. See [Mechanical Guardrails](#mechanical-guardrails).
 
 ## Dependency Direction
 
 `PdfjsViewer` is intentionally the facade and cross-owner coordinator. It owns public
 lifecycle ordering, generated/custom control integration, cross-owner panel effects,
-gesture integration, progress/events, and search presentation state. `DocumentView`
-exclusively owns document content and page-surface DOM construction, attachment, canonical
-wrapper sizing, and reflow. `DocumentRenderer` exclusively owns committed main-canvas sizing.
-Private modules may
-provide state owners, controllers, planners, policies, and validation, but they do not
-import the facade.
+gesture integration, progress/events, and search presentation state. Private owners do
+not import the facade. Planners, policies, and validators work on values; they do not
+own viewer lifecycle or DOM orchestration.
 
-The current owners are:
+`viewer-contracts.ts` owns public viewer structure. The facade and private owners import
+those contracts directly. The sole reverse reference is type-only:
+`PdfjsViewerPrintContext.viewer` names the public facade instance supplied to adapters
+and emits no runtime dependency.
 
-- `PdfjsViewerRuntime`: the PDF.js display API identity, worker configuration and lease,
+### Runtime And Browser Context
+
+- `PdfjsViewerRuntime` owns the PDF.js display API identity, worker configuration and lease,
   viewer registration, and participation in package-global keyboard routing. One router
   per owning `Window` owns that window's listener and sends each event to the exact runtime
   registration most recently selected by explicit `setActive(true)`; deactivation,
@@ -173,19 +125,35 @@ The current owners are:
   Every viewer receives an explicit runtime. A package-private `PdfjsViewerRuntimeAccess`
   capability bridge exposes registration and worker checks to the facade without presenting
   the runtime itself as a controller.
-- `PdfjsViewer` DOM context: one immutable `rootEl.ownerDocument` and its required
-  `defaultView` define constructors, node creation, focus, selection, hit testing, media/DPR,
+- The facade fixes the browser context at construction: one immutable `rootEl.ownerDocument`
+  and its required `defaultView` define constructors, focus, selection, hit testing, media/DPR,
   timers/frames, observers, downloads, print context, and keyboard routing. Direct bindings
   must belong to that document. Exact mount documents remain the node-creation authority.
-- `LifecycleScope`: tracked viewer- or document-lifetime callbacks, listeners, timers,
-  animation frames, cancellation, and cleanup registration. The facade assigns work to
-  a scope.
-- `DocumentRenderer`: the complete active-document raster owner. It owns a renderer
-  document ID, profile and effective rendering-activity policy, detached view snapshots,
-  planning, queueing,
-  renderer-mediated page acquisition and PDF.js `render()`, task/resources, immutable optional-content/
-  annotation raster state, exact output identity and annotation-canvas map, atomic canvas commit,
-  reuse, invalidation, placeholders, eviction, admission-suspension tokens, readiness, and diagnostics.
+- `pdfjs-compatibility.ts` owns qualified PDF.js API-shape
+  adaptations, including the `getMarkInfo()` runtime-`Map`/generated-type mismatch,
+  workerPort access, optional-content cloning, annotation/XFA invocation, and policy-free
+  exact render-task cancellation mechanics. State, scheduling, and lifecycle policy stay
+  with the calling owners.
+
+### View, Page Sources, And Raster Work
+
+- `DocumentView` is the canonical view owner. Its private `PageLayoutEngine` owns
+  monotonic topology and geometry revisions, reading-position policy, and the exact surface
+  registration epochs; the facade does not instantiate the engine or project its state.
+  `DocumentView` owns page-surface construction and attachment, canonical wrapper sizing,
+  reflow, scale/fit/rotation/layout, detached render snapshots, and text viewport demand.
+  The facade acquires the exact reference-row pages before committing one latest-wins
+  view intent. Failed or superseded preparation cannot partially mutate the canonical
+  view. Facade-owned pending rotation lets unresolved relative requests accumulate without
+  stale settlement clearing a newer target.
+- `DocumentPageUsage` admits usage before `getPage()` and keeps shared PDF.js page proxies
+  live until every admitted use releases. Close rejects new use and awaits those users.
+  The [display-source resolver](#display-page-sources) sends display-derived consumers to
+  the exact canonical or auxiliary source; it does not change canonical page identity,
+  layout, or destinations. Each auxiliary document retains its own page-use owner.
+- `DocumentRenderer` owns [main and detail raster work](#rendering), including effective
+  rendering policy, output identity, atomic canvas commit, readiness, and committed main-canvas
+  sizing. Its private scheduler owns queue and operation transitions, not committed bitmap metadata.
   Admission suspensions are viewer-scoped and survive document reset/replacement. Annotation backing
   stores use exact per-canvas owner references across active renders, committed/direct/placeholder
   output, replacement, and settling presentation; a backing store is zeroed only when its final exact
@@ -195,66 +163,99 @@ The current owners are:
   and advances its surface registration. Resizing alone leaves browser-owned font/shaping caches
   alive on the retained canvas host. Replacement preserves the wrapper, overlays and geometry;
   old asynchronous leases become stale, and preserved output is never replaced by this path.
-  Thumbnail pixel eviction likewise replaces its current painted canvas with a shallow
+- `DocumentThumbnails` owns [thumbnail demand and rendering](#thumbnail-rendering), sharing
+  page use and raster arbitration but not queues or canvases with the main renderer. Thumbnail pixel
+  eviction replaces its current painted canvas with a shallow
   zero-sized clone, preserving placeholder attributes/geometry and sibling controls while
   transferring resize observation on the next viewport-demand frame only for exact-current,
   active near-visible demand, rather than creating a new target during resize delivery. Stale-item cleanup
   cannot replace or observe a successor document's canvas; active temporary writers and
   retained replacement bitmaps keep their existing physical-settlement ownership.
-- `DocumentPageUsage`: the document-scoped page-proxy usage owner. It admits use before
-  `getPage()`, coordinates cached proxy identities shared by rendering, text extraction,
-  navigation, annotations, and text presentation, and delays cleanup until every admitted
-  user releases. Document close rejects new use and settles after all admitted use ends.
-- `DocumentThumbnails`: the complete open-view-only thumbnail owner. It measures CSS-owned
-  surface width, acquires pages lazily, owns one background render, zero-backing-store all-page
-  placeholders, detached staging-canvas commit,
-  synchronously seeded visible/near-visible demand, visible-first and directional preemption,
-  admission-aware viewport-distance cache eviction, optional-content/form-appearance bitmap identity,
-  lazy retained-canvas refresh, scoped retries, admission-suspension tokens, active-row reveal, and reset.
-  It shares page uses and raster arbitration but no main-renderer queue or canvas.
-- `RasterWorkCoordinator`: viewer-scoped semantic arbitration. Urgent main-view pressure,
+- `RasterWorkCoordinator` owns viewer-scoped raster arbitration. Urgent main-view pressure,
   motion, transient view work, and effective rendering/view inactivity revoke the one background lease; the
   lease remains occupied until PDF.js physically settles. Exclusive acquisition suspends both
   raster owners with exact tokens, revokes background work, awaits all captured physical drains,
   and resumes only those tokens when the exclusive lease is released.
-- `pdfjs-compatibility`: the sole qualified PDF.js API-shape boundary. It owns capability
-  diagnostics, narrow casts including the qualified `getMarkInfo()` runtime-Map/generated-type
-  mismatch, workerPort access, optional-content cloning, annotation/XFA
-  invocation, and policy-free exact render-task cancellation mechanics shared by raster owners.
-- `RenderScheduler`: lower-level plan, queue, admission, operation, task, reservation,
-  temporary-buffer, cancellation, and settlement machinery used only by
-  `DocumentRenderer`. It does not own committed bitmap metadata.
-- `PageLayoutEngine`: geometry/topology engine composed privately by `DocumentView`. It owns
-  monotonic topology/geometry revisions, canonical viewport reading-position policy,
-  and the exact registration-epoch surface registry;
-  it is not instantiated or projected by the facade.
-- `DocumentSearch`: the complete atomic immutable text index, preparation identity,
-  readiness, and indexing error. The facade owns search-panel intent, UI match selection,
-  ARIA state, IME behavior, and completion events.
-- `DocumentInformation`: the complete lazy metadata and document-information owner. It
-  joins concurrent requests, normalizes PDF.js `Map`-based custom information and mark
-  information plus `Set`-based permissions, atomically publishes only package-owned data,
-  caches one canonical settled document-lifetime result and creates a fresh detached
-  projection for every public call. Info-dictionary values, parsed XMP properties, fingerprints,
-  explicit permissions, form/signature capabilities, and tagged-PDF flags remain distinct.
-  It does not call `getDownloadInfo()`, since reporting byte size must not force a
-  range-loaded document to finish downloading.
-- `ViewerDocumentInformation`: optional generated default-UI presentation of a detached
-  `DocumentInformation` projection. The facade supplies the public query callback; the UI
-  owner renders only localized common fields, rejects stale async results, and never acquires
-  PDF.js metadata itself. `ViewerDialog` supplies shared native-modal backdrop dismissal and
-  focus restoration to this owner and `ViewerPrintSetup`. Custom and headless integrations
-  own their information presentation and consume `getDocumentInformation()` directly.
-- `DocumentAttachments`: the complete document-level embedded-file model. It joins one
-  catalog read, normalizes map keys into opaque document-scoped IDs and safe package-owned
-  metadata, and returns detached public projections. Attachment bytes are read only on demand,
-  joined per ID while in flight, and never cached after settlement. Uncancellable PDF.js reads
-  remain cleanup dependencies after public callers have been cancelled.
-- `DocumentAttachmentsPresentation`: the complete attachment-view owner. It owns one
-  preparation-to-DOM handoff per document, loading/empty/error/list markup, delegated download
-  controls, per-item busy/error state, localized labels, and stale-completion rejection. It emits
-  semantic attachment IDs; the facade owns byte-to-Blob conversion and browser activation.
-- `DocumentLayers`: the complete display-intent optional-content owner. It acquires the
+- Page overlays live under `DocumentView`, not the raster owner. `DocumentPageOverlays`
+  positions registrations in native PDF coordinates using the actual PDF.js viewport clone
+  for crop boxes, user units, scale, and rotation. The facade acquires a page through
+  `DocumentPageUsage`, checks the captured document token, registers the overlay, and
+  immediately releases the page use. Geometry notifications follow page-surface
+  transactions, not scrolling or bitmap replacement. Page-local hosts are pointer-transparent
+  outside consumer elements. Host activity hides and inerts current and future hosts without
+  changing consumer nodes or publishing geometry. Activity survives document reset;
+  registrations do not. Disposal and reset remove registered elements and listeners from
+  the viewer's surfaces. Controlled printing never consumes overlay DOM.
+- Page-point hit testing checks the exact surface against the browser hit target, then
+  inverts the renderer's existing PDF.js viewport using CSS-relative ratios. It acquires no
+  page and caches no extra transform. Point jumps prepare canonical target-row geometry,
+  validate the crop before starting a navigation intent, and install exact sizes without
+  refitting. The shared destination path positions the point; pending render geometry
+  preserves its scrollport offset until independent movement. Replacement-page hits map
+  back into the canonical crop box using the already validated geometry.
+
+### Navigation, Search, And Input
+
+- `DocumentNavigation` supplies detached outline and destination models and persistence
+  policy; PDF named destinations, outline destinations, and prefix-stripped navigation
+  destination IDs are distinct. `DocumentNavigationHistory` owns bounded document-local
+  Back/Forward stacks, not browser history, URLs, or the navigation-state adapter. It accepts
+  normalized baseline rendered-page locations neutral to viewer rotation. Geometry restoration
+  must succeed through `DocumentView` before stack mutation. The facade owns [movement and commit
+  policy](#navigation-intent); controls and outline presentation send semantic commands without
+  reading or mutating canonical geometry.
+- `DocumentSearch` owns the immutable text index and query model. The facade owns
+  [search publication](#search-publication), panel intent, UI match selection, ARIA, and IME behavior.
+  `DocumentTextPresentation` owns exact mappings to the runtime's PDF.js `TextLayer`, highlights,
+  and selection behavior on admitted surfaces. The facade owns the public mode and sequences work
+  across owners; see [Text Presentation And Selection](#text-presentation-and-selection).
+- `PointerScrollController` and `ZoomGestureController` own transient gesture state, not canonical
+  scale or position. The facade admits DOM events, coordinates selection and touch zoom CSS, and
+  sequences the sole canonical zoom commit through `DocumentView`. In text-selection mode, a
+  primary mouse press on mapped text keeps native selection; paper and other textless targets
+  route to ordinary drag scrolling. Safari
+  WebKit gesture events take exclusive ownership if Pointer Events also report the pinch.
+  Document-level terminal listeners let either stream settle when targeting changes.
+  One-finger zoom uses the pinch Pointer Events lifecycle, including detached targets; cancelable
+  `touchmove` lets a qualifying drag take over from native scroll. It anchors at the second tap
+  and settles before a new pinch. Cancelling only the preview preserves live pointers, while
+  hiding the page discards the interrupted drag.
+- `ViewerFullscreen` owns the browser mechanics: it derives active state from the exact
+  `document.fullscreenElement`, serializes requests toward the latest desired state, and never exits
+  another element's session. The facade owns feature admission, public results/events, controls,
+  and document-scoped presentation coordination. Presentation entry snapshots the canonical view
+  and location, suppresses panels without discarding open/selected state, stops continuous
+  gestures, requests fullscreen while activation exists, and uses the existing view transaction
+  to fit one page. Entry and exit coalesce resize work until the view transition settles.
+  An explicit presentation-page anchor, updated only by intentional navigation, governs resize,
+  delayed measurement, scroll anchoring, and deferred view scrolling. Exit restores ordinary
+  layout/fit/scale and same-page location at the page reached, releases panel suppression and focus,
+  and reconciles rendering/navigation. When fullscreen and presentation coexist, exiting or losing
+  either exits both. Replacement, close, host deactivation, root disconnection, and destroy
+  invalidate stale mode work before asynchronous fullscreen settlement can publish state.
+- Presentation input bypasses continuous pointer scrolling. `PresentationInputController`
+  translates keyboard, vertically dominant wheel deltas with cooldown, tap zones, bounded vertical
+  flings, and overlay controls into discrete step, boundary, and exit commands. Deactivation
+  synchronously clears timers, pointer state, wheel accumulation, and click suppression. This
+  controller knows neither PDF.js nor fullscreen, document identity, history, or view geometry.
+
+### Document Content And Its Presenters
+
+- `DocumentInformation` joins lazy metadata requests, normalizes PDF.js `Map`-based custom
+  and mark information and `Set`-based permissions, and caches one settled document-lifetime
+  result. Public callers receive fresh detached projections; info-dictionary values, parsed XMP,
+  fingerprints, explicit permissions, capabilities, and tagged-PDF flags remain distinct.
+  It does not call `getDownloadInfo()` to force size discovery on range-loaded documents.
+  The generated information dialog consumes this projection; custom and headless hosts own
+  their own metadata UI. The presenter rejects stale results and does not query PDF.js.
+- `DocumentAttachments` joins one catalog read, normalizes map keys into opaque document-scoped
+  IDs, and returns detached metadata. It joins bytes per ID only while a read is in flight;
+  uncancellable reads remain cleanup dependencies after public cancellation.
+  `DocumentAttachmentsPresentation` owns one preparation-to-DOM handoff per document,
+  localized loading/empty/error/list state, per-item feedback, and stale-result rejection.
+  It emits attachment IDs, not browser actions; the facade owns
+  [Blob creation and activation](#download).
+- `DocumentLayers` owns display-intent optional content. It acquires the
   active proxy's initial configuration before first render, detaches order and group data,
   records loaded/default and current visibility, and publishes a monotonically
   revised fresh PDF.js configuration with its exact promise. Published configurations are
@@ -263,8 +264,8 @@ The current owners are:
   are latest-wins while inheriting staged choices; replacement synchronously revokes them.
   Acquisition failure is a stable feature-local error: the Layers view becomes unavailable and
   ordinary rendering continues without retaining a previous document's configuration.
-- `DocumentLayersPresentation`: the complete optional-content view owner. It renders the
-  detached tree as nested fieldsets and checkboxes, delegates one atomic mutation at a time,
+  `DocumentLayersPresentation` renders the detached tree as nested fieldsets and checkboxes,
+  delegates one atomic mutation at a time,
   owns loading/empty/error/reset presentation and focus retention, and never accesses PDF.js.
   The facade installs each committed configuration across main raster, thumbnail, and
   annotation owners and then dispatches `pdf:layerschange`.
@@ -275,39 +276,21 @@ The current owners are:
   closed-panel visibility and text changes are applied when it is reopened.
   Authoritative presentation publication supersedes pending UI settlements, so reentrant
   consumer mutations cannot be rolled back by an older checkbox/reset result or error.
-- `LayerPageDependencies`: a private detached index of caller-attested complete displayed-page
-  effects. The facade validates its required opaque ready-document token and clears it at
+  `LayerPageDependencies` indexes caller-attested complete displayed-page effects. The facade
+  validates its required opaque ready-document token and clears the index at
   load admission, replacement, close and destruction. Unknown changed IDs force global
   invalidation; known empty sets mean authoritatively no displayed-page effects. Actual
   changed IDs include implicit radio-group changes and are computed by `DocumentLayers`.
-- `DocumentPageOverlays`: private DOM positioning owned by `DocumentView`, not by the raster
-  owner. Registrations use native PDF coordinates and the actual PDF.js viewport clone, so
-  crop boxes, user units, scale and intrinsic/viewer rotation remain authoritative. The
-  facade acquires a page through `DocumentPageUsage`, checks its captured document token
-  after acquisition, registers the overlay, and immediately releases the page use. Geometry
-  updates follow page-surface transactions, not scrolling or bitmap replacement. Hosts are
-  page-local and pointer-transparent outside consumer elements. The facade forwards host
-  activity through `DocumentView`; the owner hides and inerts existing and newly created
-  hosts without changing consumer nodes or publishing geometry. Activity survives document
-  reset, while registrations do not. Disposal and document reset remove elements and
-  listeners; controlled printing never consumes overlay DOM.
-- Page-point hit-testing checks the `DocumentView` surface registry against the browser's hit
-  target, then inverts the renderer's existing PDF.js viewport using CSS-relative ratios. It
-  does not acquire pages or cache extra transforms. Point jumps acquire canonical geometry
-  for the current target row, validate the canonical crop before starting a navigation intent,
-  and install exact sizes without refitting. The shared destination path positions the point;
-  pending render geometry preserves its scrollport offset until independent movement. Replacement
-  page hits map back into the canonical crop box using the already validated geometry.
-- `DocumentFormState`: the complete document-scoped form-value owner. It captures visible loaded
-  values from the PDF.js field-object `Map` plus initial annotation storage, keeps every widget binding and
+- `DocumentFormState` owns document-scoped form values, not DOM, browser activation, raster
+  work, or print jobs. It captures visible loaded values from the PDF.js field-object `Map`
+  plus initial annotation storage, keeps every widget binding and
   affected page for each logical ID, translates namespaced storage access, owns dirty/storage/page
   revisions, resets to loaded values, and queues uncancellable exports by revision. Equal revisions
   join one save, newer revisions queue one latest save, and every caller receives detached bytes.
   Optional field-index and metadata reads run behind a stable unavailable form facade and never gate
   ordinary document rendering. Their all-started settlement belongs to document teardown; late current
-  completion publishes availability or degradation through `DocumentPresentation`. It owns no DOM,
-  browser activation, raster work, or print job.
-- `DocumentPresentation`: the complete annotation-derived page-presentation owner. It
+  completion publishes availability or degradation through `DocumentPresentation`.
+  `DocumentPresentation` owns annotation-derived page DOM and interaction. It
   acquires annotations only through renderer-admitted exact presentation contexts and uses
   the runtime-injected PDF.js `AnnotationLayer` through a narrow package link-service adapter.
   Before PDF.js sees data, an explicit action matrix admits only safe external/internal links,
@@ -317,114 +300,27 @@ The current owners are:
   `annotationMarkup`, while raster appearances stay in the page render. It owns exact layer
   instances, safe icon/download URLs, localized fallback labels, focus/open-popup placeholder
   retention, exact surface/raster/map/data/config identity, synchronous destruction, and stale-work
-  rejection. Renderer
-  presentation currentness governs asynchronous acquisition and publication only; once
-  published, durable interaction is admitted by the owner's exact layer, lease, and document
+  rejection. Renderer presentation currentness governs asynchronous acquisition and publication
+  only; once published, durable interaction is admitted by the owner's exact layer, lease, and document
   generation identity rather than by the settled renderer lane. It consumes `DocumentFormState` and emits
-  semantic destination/named-navigation intents; the facade executes movement, routes OCG
+  semantic destination/named-navigation intents; the facade executes movement, routes optional-content
   transactions to `DocumentLayers`, and supplies lifecycle-tracked attachment reads. For forms it
   retains page DOM, focus pins, cross-page Tab continuation, and visible reset synchronization. Every
   AnnotationLayer-facing widget ID, field name, and field-object ID receives a package-owned
   per-viewer namespace; the adapter removes it before accessing original storage keys. This makes
   PDF.js's document-global `querySelector`/`getElementsByName` implementation safe without
   patching PDF.js or restricting the application to one form viewer.
-- `DocumentTextPresentation`: the complete document-lifetime text-presentation owner. It
-  owns package adapters around the runtime-injected PDF.js `TextLayer`, exact lease/page mappings, search and
-  page-indexed search/highlight caches, semantic endpoint bookmarks, viewport demand and
-  active-match and selection pins, exact toolbar-retention transactions, native-range observation/rollback,
-  mouse edge autoscroll, managed-copy completion, bounded zoom recovery, and reset. The
-  facade owns public mode state and cross-owner sequencing.
-- `DocumentView`: the complete production canonical view owner. It composes
-  `PageLayoutEngine` and exclusively owns scale, selected/effective fit mode, fit-active
-  state, viewer rotation, page layout, document page count and
-  preferred layout, topology, surface DOM, canonical wrapper CSS sizing, renderer reflow/reconciliation,
-  detached render snapshots, text viewport demand, motion, and geometry batching as
-  semantic transactions. The facade acquires exact reference-row pages through
-  `DocumentPageUsage` before committing one latest-wins intent; failed or superseded
-  preparation cannot partially mutate canonical mode, scale, or rotation. Facade-owned
-  pending rotation intent lets unresolved relative requests accumulate while owner identity
-  prevents stale settlement from clearing a newer target.
-- `ViewerFullscreen`: the viewer-lifetime, exact-root standard Fullscreen API owner. It derives
-  active state only from `document.fullscreenElement`, serializes browser requests toward the latest
-  requested state, retains request failures for facade projection, and never exits another
-  element's fullscreen session. The facade owns feature admission, public results/events, generated
-  and custom control state, and the relationship with document-scoped presentation mode.
-- Presentation mode remains facade coordination rather than a second renderer. Entry snapshots the
-  canonical `DocumentView` configuration and location, suppresses `ViewerPanels` without discarding
-  open/selected state, cancels continuous gestures, requests fullscreen synchronously while user
-  activation exists, and commits single-page contain fitting through the existing view transaction.
-  Entry and exit retain exclusive view-transition ownership: resize work is coalesced until the mode
-  transaction settles. An explicit presentation-page anchor, updated only by intentional navigation,
-  remains authoritative across window/container resize, delayed row measurement, scroll anchoring,
-  and deferred view scrolling.
-  Exit preserves the page reached, restores the prior layout/fit/scale and same-page location,
-  releases panel suppression and focus, and reconciles rendering/navigation. When fullscreen and
-  presentation coexist they form one immersive session, so loss or explicit exit of either exits
-  both. Replacement, close, host deactivation, root disconnection, and destroy invalidate stale
-  document/mode work before asynchronous Fullscreen API settlement can publish state.
-- `PresentationInputController` owns only presentation input and transient overlay mechanics. Its
-  viewer-lifetime listeners translate keyboard, wheel, tap-zone, swipe/fling, and overlay-button
-  input into semantic step, boundary, and exit callbacks; `setActive(false)` synchronously clears
-  timers, pointer state, wheel accumulation, and click suppression. It does not know PDF.js,
-  fullscreen, document generations, navigation history, or canonical view geometry. The facade
-  remains the owner of those cross-feature transactions and supplies narrow semantic callbacks.
-- `DocumentNavigation`: the detached outline, named-destination, resolved-destination
-  selection, and persisted navigation-destination model. It returns semantic movement
-  intents. `DocumentOutlinePresentation` owns outline-view markup, labels, filtering,
-  focus, active reveal, and local scrolling. The facade owns movement execution and
-  public preparation events. PDF named destinations, outline destinations, and
-  prefix-stripped navigation destination IDs remain distinct concepts.
-- `DocumentNavigationHistory`: the private document-local Back/Forward owner. It retains at most
-  100 frozen `(page, xRatio, yRatio)` locations supplied by `document-location.ts` in normalized
-  baseline rendered-page space neutral to viewer-added rotation. Selection is
-  transactional: the facade restores through `DocumentView` before committing stack mutation, so
-  unavailable geometry cannot consume a location. It has no dependency on browser history,
-  URLs, or `PdfjsViewerNavigationStateAdapter`.
-- `DocumentOutlinePresentation`: the complete outline-view owner. It owns one
-  preparation-to-DOM handoff identity per document, tree/empty/error markup, filter
-  controls and matching, accessible preparation state and its visual-state class,
-  item listeners, active classes, transition-aware reveal,
-  focus-on-open, local keyboard scrolling, immediate and next-frame user takeover of native
-  smooth reveal through an unpainted non-no-op scroll cancellation without retaining host scroll
-  styles, and reset. It consumes detached entries and
-  emits semantic keys; it neither selects destinations nor moves the document.
-- `ViewerPanels`: the complete viewer-lifetime sidebar and toolbar-popover interaction
-  owner. It owns selected sidebar view, open state, overlay detection, outside dismissal,
-  mutual exclusion, `inert`/ARIA state, focus restoration, host-active visibility,
-  primary pressed-button selectors, the secondary-view menu, menu focus and keyboard
-  navigation, logical-direction touch-swipe dismissal, dynamically discovered close controls,
-  listeners, and selection-retention tokens. It
-  emits semantic open/close effects; feature preparation and view content stay outside.
-- `PointerScrollController` and `ZoomGestureController`: bounded gesture state machines. `ZoomGestureController` owns transient wheel, pinch, and one-finger touch zoom session state (including input RAFs and timers), while the facade admits DOM events, coordinates selection/touch zoom CSS, and performs the sole canonical `DocumentView` commit.
-  The facade owns listener lifecycle, native-input arbitration, and cross-feature commit
-  sequencing. In text-selection mode, the facade asks `DocumentTextPresentation` whether the
-  primary-mouse target is mapped selectable text; mapped text retains native selection, while
-  paper and other textless page presentation route to ordinary drag scrolling. WebKit gesture
-  events take exclusive ownership when Safari also emits a
-  Pointer Events stream for the same pinch; document-level terminal listeners guarantee
-  that either stream releases its transient session when event targeting changes.
-  One-finger zoom shares the pinch Pointer Events lifecycle, from qualifying the taps through
-  release, even if the original target is detached. Cancelable `touchmove` events let a
-  qualifying drag take over from native scrolling. The gesture keeps a
-  fixed anchor at the second tap and settles before another touch can start a pinch. Canceling
-  only the preview preserves live pointers, while hiding the page discards the interrupted drag.
-  Presentation bypasses continuous pointer-scroll ownership: `PresentationInputController`
-  accumulates vertically dominant wheel deltas with one-step cooldown and recognizes one bounded
-  vertical pointer fling, then routes both through the facade's same immediate discrete-page command
-  as keyboard/navigation controls.
-- `DocumentProgressFeedback`: optional native document-progress DOM, value interpolation, and timer presentation
-  state. The facade chooses operation phase and progress values; unknown network totals use
-  the `<progress>` element's indeterminate state rather than an estimated percentage. It
-  publishes render progress only until the active renderer document first reaches readiness;
-  later same-document rendering is intentionally silent. Print-sheet progress remains a
-  separate `ViewerPrintSetup` concern because its exact values and dialog lifetime are distinct.
-- Pure planner, policy, matching, destination, option, and validation helpers: values in,
-  values/results out; they own no viewer lifecycle or DOM orchestration.
 
-`viewer-contracts.ts` owns public viewer structure. The facade and private owners import those
-contracts rather than defining or forwarding them through `pdfjs-viewer.ts`. The sole reverse
-reference is type-only: `PdfjsViewerPrintContext.viewer` names the public facade instance supplied
-to adapters and emits no runtime dependency.
+### Print Jobs And Browser Handoff
+
+The facade owns print permission, route admission, and public results. `ViewerPrintSetup`
+owns the controlled-native dialog, not the print job; other routes bypass that setup.
+`DocumentPrint` owns the native job up to invocation, including exclusive raster admission,
+print-intent rendering, and scratch/encoded resources. On accepting an invocation,
+`NativePrintCoordinator` claims its own window-scoped dialog slot and takes responsibility
+for output cleanup and release of the exact exclusive raster lease, in that order. This
+handoff can outlive document close or viewer destroy. See
+[Forms, Layers, And Printing](#forms-layers-and-printing) for the full procedure.
 
 ### Extensible Public Contracts
 
@@ -439,17 +335,9 @@ Four public contracts define stable extension points for capabilities that can g
 - Public and private search matches contain ordered source segments. `DocumentSearch` matches
   one concatenated original-text stream per page and maps each result back to exact PDF.js
   text-item UTF-16 ranges for `DocumentTextPresentation` and the detached public projection.
-- The `ViewerPanels` sidebar shell (`sidebar.container`, `sidebar.toggle`,
-  `sidebar.primaryViews`, `sidebar.moreToggle`, `sidebar.moreMenu`, `sidebar.close`, `.pdf-sidebar`)
-  owns open state, active-view identity, overlay policy, focus restoration, and outside
-  interaction. Host deactivation hides and inerts both the shell and every managed view,
-  primary buttons expose `aria-pressed`, overflow entries expose radio-menu state, and
-  all managed view panels remain labelled regions rather than mixing tab and menu semantics.
-  including directly bound view elements outside the shell. `DocumentOutlinePresentation` owns only the current `"outline"` view's
-  content, filtering, focus, reveal, scrolling, and preparation handoff.
-  `DocumentThumbnails` owns the current `"thumbnails"` view, and
-  `DocumentAttachmentsPresentation` owns the current `"attachments"` view. Future layer views
-  may share the shell only through their own complete owners and view-specific bindings.
+- The sidebar shell exposes open and selected-view state independently of each view's content.
+  New managed views need their own complete owner and view-specific bindings; sharing the
+  shell does not grant ownership of another view's preparation or DOM.
 - Annotation and document-content policy uses separate `features.annotationLinks`,
   `features.annotationMarkup`, `features.forms`, and `features.layers` categories. `DocumentPresentation`
   keeps annotation/AcroForm and pure-XFA DOM as separate branches. Pure XFA uses only the runtime-injected
@@ -469,6 +357,8 @@ The optional document-information action and dialog are controlled by
 information bindings or stable information-dialog hooks; they call the facade's detached metadata
 query and own markup, translation, formatting, and lifecycle. Generated UI therefore remains
 downstream of and optional to the metadata model and public API.
+`ViewerDialog` handles native-modal backdrop dismissal and opener focus restoration for
+the generated information dialog and controlled-native print setup.
 Generated default and custom variants share `.pdf-close-layout` wrappers; the default theme
 alone styles them as grid overlays for menu and modal close buttons:
 the full-height `.pdf-close-content` and close-first `.pdf-close-rail` share one grid area.
@@ -476,9 +366,11 @@ The rail is sticky within the complete content, not a short header, and its clos
 has a constant subtle shadow. Inert icon placeholders share the close button's intrinsic
 sizing to reserve its footprint in headers and wrapping menu actions. This is default-theme presentation,
 with no scroll listeners, runtime state, or changes to custom UI hook contracts.
-Document loading and first rendering use one optional native `.pdf-document-progress`
-element. Print preparation uses a separate native `.pdf-print-progress` element owned by
-`ViewerPrintSetup`; the two indicators share semantic markup but not lifecycle state.
+The facade chooses document progress phases and values; `DocumentProgressFeedback` owns
+projection and transition timers for the optional native `.pdf-document-progress` element.
+Unknown network totals are indeterminate. Render progress ends at initial readiness, not
+on later renders of the same document. `ViewerPrintSetup` owns the separate native
+`.pdf-print-progress` element and its dialog-scoped lifecycle.
 Preparation indicators require no package-owned spinner elements: owners publish exported
 state classes on existing bound presentation elements. `default-ui.css` supplies pulsing-circle
 presentation, while custom consumers may replace or omit it without changing bindings.
@@ -496,6 +388,14 @@ host markup. `.pdf-search-extension` and
 slots in generated markup. They are not discovered viewer bindings, and the pure renderer
 does not accept raw HTML. The default menu places its menu slot after primary actions and
 before the Text Selection action.
+
+`ViewerPanels` owns viewer-lifetime sidebar and toolbar-popover interaction, including
+open/selected state, overlay policy, dismissal, mutual exclusion, and focus/selection
+retention. Host deactivation hides and inerts the shell and every managed view, including
+direct bindings outside the shell. Primary buttons use `aria-pressed`, overflow entries
+use radio-menu state, and view panels remain labelled regions. The shell emits semantic
+open/close effects; feature preparation and content belong to the outline, thumbnail,
+attachment, and layer owners, not the shell.
 
 `ViewerNavigationControls` receives the resolved toolbar page and history bindings as a group. It
 owns their listeners, drafts and composition, press recognition, and focus/ARIA behavior. The facade
@@ -572,32 +472,26 @@ every runtime module and transitive declaration needed by the non-bundled graph,
 source maps with embedded source content for debugging. Declaration maps are omitted because their
 TypeScript source targets are not published.
 
-## Lifecycle Hierarchy
+## Lifecycle Details
 
-The hierarchy is viewer lifetime, load-request identity, document lifetime, then
-render-operation lifetime:
+### Viewer Setup And Shutdown
 
-1. **Viewer lifetime** starts at construction and ends at `destroy()`. It owns permanent
-   UI, listeners/observers, runtime registration, and viewer-scoped callbacks. Construction
-   first completes validation and duplicate-ID/runtime preflight without mutation. Permanent
-   releases are registered with the viewer `LifecycleScope` where the resources are acquired.
-   Scope cancellation invalidates callbacks before disconnecting observers, unregistering exact
-   keyboard ownership, and detaching a successfully attached runtime. Wake lock and fullscreen
-   stop earlier so mode callbacks cannot run during document teardown. Normal destruction then
-   invalidates the live document before cancelling the viewer scope; failed construction instead
-   cancels the initial document scope and cleans up only initialized owners. Generated UI and owned
-   markers are removed after the initialized view has been reset. Construction is always
-   document-free and produces the same `closed` state as `close()`; close and replacement do not
-   cancel the viewer scope.
-2. **Load request** begins only through explicit `load()`, uses a monotonically changing request
-   identity, and owns one exactly-once public result. The latest request wins; an older load cannot
-   publish a proxy, state, or error into its successor and settles as cancelled with a precise cause.
-3. **Document lifetime** begins for each admitted document and ends on close,
-   replacement, or destruction. It owns document callbacks, preparation, interaction,
-   layout, search/navigation models, and document-relative scheduled work.
-4. **Render-document and operation lifetime** is nested in one document and owned by
-   `DocumentRenderer`. The scheduler owns operation slots underneath it. Immutable
-   document, result, execution, and surface identity follow work through settlement.
+Option normalization and duplicate-ID/runtime preflight precede DOM setup. Hook discovery
+can still fail after root markers and generated UI are installed, triggering rollback.
+The facade assigns callbacks, listeners, timers, frames, and cleanup to the viewer or
+document `LifecycleScope` according to the resource's lifetime. Register permanent releases
+where resources are acquired. Scope cancellation invalidates callbacks before disconnecting
+observers, unregistering exact keyboard ownership, and detaching an attached runtime.
+Global keyboard activation commits only after setup succeeds.
+
+Wake lock and fullscreen stop first so mode callbacks cannot run during document teardown.
+Normal destruction then invalidates the live document before cancelling the viewer scope;
+failed construction instead cancels the initial document scope and cleans up only initialized
+owners. Teardown removes the generated shell and package-added markers after the initialized
+view is reset. It does not remove the host root or strip preexisting markers from surviving
+elements. Reset leaves a caller-bound document container in place but clears all its children.
+Dedicated sidebar content mounts are also viewer-managed. Keep caller-owned controls outside
+managed content mounts, whose children can be replaced during use or cleared during teardown.
 
 ### Screen Wake Lock
 
@@ -1364,7 +1258,8 @@ reveal on the next animation frame. Selection changes while the outline remains 
 viewer motion policy. Lazy preparation republishes current semantic selection after installing DOM,
 so opening never depends on a later incidental document scroll. Pointer, wheel, touch, and keyboard
 intent cancel a pending opening reveal; layout-generated scroll events during sidebar transitions do
-not take manual ownership or suppress final positioning.
+not take manual ownership or suppress final positioning. User takeover interrupts native smooth
+reveal both immediately and on the next frame, without retaining changes to host scroll styles.
 
 `DocumentView` derives one canonical reading position from measured page rectangles. Its anchor is
 horizontally centered and 35 percent down the scrollport, favoring content in the leading part of

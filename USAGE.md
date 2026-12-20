@@ -1063,9 +1063,9 @@ The package root also exports the relevant TypeScript contracts, including
 options. `renderPdfjsViewerUi()` and `PDFJS_VIEWER_UI_HOOKS` are
 available for custom integration as described in
 [Customize and localize the UI](./CUSTOMIZATION.md#customize-and-localize-the-ui). Package implementation files
-are not public entry points. Treat the generated package-root declaration (`dist/index.d.ts`)
-and the package-root export inventory in [`ARCHITECTURE.md`](./ARCHITECTURE.md#module-status-and-audience)
-as the complete current API inventory.
+are not public entry points. See the installed package-root declaration (`dist/index.d.ts`)
+for the complete API and the [package boundary](./ARCHITECTURE.md#module-status-and-audience)
+for what is supported.
 
 ### View controls
 
