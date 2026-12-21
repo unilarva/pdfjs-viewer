@@ -50,8 +50,12 @@ jobs:
             script: chromium:non-csp
           - label: firefox
             script: firefox:non-csp
-          - label: webkit
+          - label: webkit-standard
             script: webkit
+            flavor: standard
+          - label: webkit-legacy
+            script: webkit
+            flavor: legacy
           - label: csp
             script: csp
           - label: mobile-chromium
@@ -63,9 +67,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: npm ci
-      - run: npm run test:browser:qualified -- "${{ matrix.script }}"
+      - run: |
+          set -- "$BROWSER_GATE"
+          if [ -n "${BROWSER_FLAVOR:-}" ]; then
+            set -- "$@" "--flavor=$BROWSER_FLAVOR"
+          fi
+          npm run test:browser:qualified -- "$@"
         env:
           HOME: /root
+          BROWSER_GATE: ${{ matrix.script }}
+          BROWSER_FLAVOR: ${{ matrix.flavor }}
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -11,6 +11,16 @@ const port =
     ? configuredPort
     : 4179;
 const baseURL = `http://127.0.0.1:${port}`;
+const webkitWorkersOverride = process.env.PDFJS_VIEWER_WEBKIT_WORKERS;
+const webkitWorkers =
+  webkitWorkersOverride === undefined ? (process.env.CI ? 1 : 2) : Number(webkitWorkersOverride);
+if (
+  (webkitWorkersOverride !== undefined && !/^\d+$/.test(webkitWorkersOverride)) ||
+  !Number.isSafeInteger(webkitWorkers) ||
+  webkitWorkers < 1
+) {
+  throw new Error("PDFJS_VIEWER_WEBKIT_WORKERS must be a positive integer");
+}
 const mobileViewport = {
   viewport: { width: 390, height: 844 },
   screen: { width: 390, height: 844 },
@@ -47,13 +57,18 @@ export default defineConfig({
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },
     { name: "firefox", use: { ...devices["Desktop Firefox"] } },
-    { name: "webkit", use: { ...devices["Desktop Safari"] } },
+    { name: "webkit", workers: webkitWorkers, use: { ...devices["Desktop Safari"] } },
     {
       name: "mobile-chromium",
       grep: /@mobile/,
       use: { browserName: "chromium", ...mobileViewport },
     },
     { name: "mobile-firefox", grep: /@mobile/, use: { browserName: "firefox", ...mobileViewport } },
-    { name: "mobile-webkit", grep: /@mobile/, use: { browserName: "webkit", ...mobileViewport } },
+    {
+      name: "mobile-webkit",
+      workers: webkitWorkers,
+      grep: /@mobile/,
+      use: { browserName: "webkit", ...mobileViewport },
+    },
   ],
 });

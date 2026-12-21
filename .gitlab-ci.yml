@@ -58,14 +58,13 @@ browser:
   parallel:
     matrix:
       - BROWSER_GATE:
-          [
-            chromium:non-csp,
-            firefox:non-csp,
-            webkit,
-            csp,
-            mobile:chromium,
-            mobile:firefox,
-            mobile:webkit,
-          ]
+          [chromium:non-csp, firefox:non-csp, csp, mobile:chromium, mobile:firefox, mobile:webkit]
+      - BROWSER_GATE: webkit
+        BROWSER_FLAVOR: [standard, legacy]
   script:
-    - npm run test:browser:qualified -- "${BROWSER_GATE}"
+    - |
+      set -- "$BROWSER_GATE"
+      if [ -n "${BROWSER_FLAVOR:-}" ]; then
+        set -- "$@" "--flavor=$BROWSER_FLAVOR"
+      fi
+      npm run test:browser:qualified -- "$@"

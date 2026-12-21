@@ -2078,10 +2078,26 @@ publishable tarball against every peer. Then it runs desktop Chromium/Firefox in
 mobile Chromium/Firefox, and desktop/mobile WebKit through Docker. It intentionally
 requires Docker and does not install browsers or system dependencies itself.
 
+Local desktop and mobile WebKit runs use up to two workers per project; CI defaults to one.
+Chromium/Firefox and the overall Playwright worker budget stay at four locally and two in CI.
+Set `PDFJS_VIEWER_WEBKIT_WORKERS` to a positive integer to override the WebKit project limit in
+native and Docker runs. This also applies to the sequential cells in `test:everything`:
+
+```sh
+PDFJS_VIEWER_WEBKIT_WORKERS=4 npm run test:everything
+PDFJS_VIEWER_WEBKIT_WORKERS=1 npm run test:browser:webkit:docker
+```
+
+Playwright's `--workers` sets the overall budget, so it can also lower the effective WebKit
+limit on direct browser invocations. It does not raise the WebKit project limit.
+
 `npm run test:browser:qualified` installs each exact peer into isolated temporary storage
 and runs that complete browser matrix with both standard and legacy display/worker/font
 assets. An optional existing browser-script suffix, for example
 `npm run test:browser:qualified -- chromium:non-csp`, selects one engine group for CI.
+GitHub and GitLab CI split desktop WebKit into standard and legacy jobs with `--flavor`. Each
+job runs every exact peer declared in `package.json` with one worker, so changes to the peer
+list do not require CI edits.
 Failed cells retain Playwright output under `test-results/matrix-<peer>-<flavor>-<script>-*/`
 and CI HTML reports under the corresponding `playwright-report/` directory. The report names
 the project and failing test. Use the cell's printed rerun command and, optionally, pass a spec

@@ -37,12 +37,6 @@ for (let index = 0; index < argumentsToParse.length; index++) {
     projectSpecified = true;
     continue;
   }
-  if (argument === "--workers") {
-    if (!argumentsToParse[index + 1]) throw new Error("Missing --workers value");
-    index++;
-    continue;
-  }
-  if (argument.startsWith("--workers=")) continue;
   forwardedArgs.push(argument);
 }
 let dependencyRoot = packageDir;
@@ -92,7 +86,6 @@ const testCommand = [
   "node",
   "./scripts/playwright-run.mjs",
   `--project=${project}`,
-  "--workers=1",
   ...forwardedArgs,
 ];
 const commandArgs = containerInstall
@@ -113,6 +106,8 @@ const result = spawnSync(
     `PDFJS_VIEWER_TEST_LEGACY=${process.env.PDFJS_VIEWER_TEST_LEGACY ?? "0"}`,
     "-e",
     "PDFJS_VIEWER_PLAYWRIGHT_RUN_ID",
+    "-e",
+    "PDFJS_VIEWER_WEBKIT_WORKERS",
     "-e",
     "CI",
     ...qualificationArgs,
