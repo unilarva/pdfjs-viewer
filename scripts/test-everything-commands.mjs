@@ -5,8 +5,6 @@
 export const TEST_EVERYTHING_COMMANDS = Object.freeze([
   "validate",
   "test:compatibility",
-  "build",
-  "validate:dist",
-  "test:browser:qualified",
   "test:pack",
+  "test:browser:qualified",
 ]);

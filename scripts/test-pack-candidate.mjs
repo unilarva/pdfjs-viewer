@@ -32,6 +32,7 @@ try {
     cwd: packageDir,
     stdio: "inherit",
   });
+  execFileSync("npm", ["run", "validate:tsdoc"], { cwd: packageDir, stdio: "inherit" });
   const result = JSON.parse(
     execFileSync(
       "npm",
@@ -57,6 +58,8 @@ try {
   ) {
     throw new Error("Candidate directory must contain exactly one tarball and its checksum");
   }
+  if (retain)
+    console.log(`Candidate tarball: ${tarball}\nCandidate SHA-256: ${checksum}\nSHA-256: ${hash}`);
   execFileSync(process.execPath, ["./scripts/validate-pack.mjs", tarball], {
     cwd: packageDir,
     stdio: "inherit",
@@ -65,8 +68,6 @@ try {
     cwd: packageDir,
     stdio: "inherit",
   });
-  if (retain)
-    console.log(`Candidate tarball: ${tarball}\nCandidate SHA-256: ${checksum}\nSHA-256: ${hash}`);
 } finally {
   if (!retain) await rm(candidateDir, { recursive: true, force: true });
 }

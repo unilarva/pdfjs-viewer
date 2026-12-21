@@ -1,13 +1,18 @@
 // SPDX-FileCopyrightText: 2022-2026 Lari Natri <lari.natri@iki.fi>
 // SPDX-License-Identifier: Apache-2.0
 
-/** Creates a one-page PDF whose filled rectangle makes raster rendering observable. */
-export function createMinimalPdf() {
+/** Creates a small PDF with a filled rectangle on each page. */
+export function createMinimalPdf(pageCount = 1) {
+  const pages = Array.from({ length: pageCount }, (_, index) => `${index + 4} 0 R`);
+  const rectangle = "0.1 0.5 0.9 rg\n30 40 140 120 re f\n";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R >>",
-    "<< /Length 27 >>\nstream\n0.1 0.5 0.9 rg\n30 40 140 120 re f\nendstream",
+    `<< /Type /Pages /Kids [${pages.join(" ")}] /Count ${pageCount} >>`,
+    `<< /Length ${Buffer.byteLength(rectangle)} >>\nstream\n${rectangle}endstream`,
+    ...pages.map(
+      () =>
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 3 0 R >>",
+    ),
   ];
   let pdf = "%PDF-1.4\n";
   const offsets = [0];

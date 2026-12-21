@@ -96,11 +96,7 @@ const testCommand = [
   ...forwardedArgs,
 ];
 const commandArgs = containerInstall
-  ? [
-      "bash",
-      "-lc",
-      `cd /work && npm ci && cd ${JSON.stringify(containerPackageDir)} && ${testCommand.join(" ")}`,
-    ]
+  ? ["bash", "-lc", 'npm --prefix /work ci && exec "$@"', "--", ...testCommand]
   : testCommand;
 const result = spawnSync(
   "docker",
@@ -115,6 +111,10 @@ const result = spawnSync(
     "HOME=/tmp",
     "-e",
     `PDFJS_VIEWER_TEST_LEGACY=${process.env.PDFJS_VIEWER_TEST_LEGACY ?? "0"}`,
+    "-e",
+    "PDFJS_VIEWER_PLAYWRIGHT_RUN_ID",
+    "-e",
+    "CI",
     ...qualificationArgs,
     "-v",
     `${dependencyRoot}:/work`,

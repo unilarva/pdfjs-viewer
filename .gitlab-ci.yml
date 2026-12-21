@@ -1,7 +1,6 @@
 stages:
   - validate
   - browser
-  - package
 
 default:
   image: node:24-bookworm
@@ -31,11 +30,18 @@ pdfjs-compatibility:
   script:
     - node ./scripts/test-pdfjs-compatibility.mjs "$PDFJS_BUILD"
 
-dist-consumers:
+exact-pack:
   stage: validate
+  image: mcr.microsoft.com/playwright:v1.61.1-noble
   script:
-    - npm run build
-    - npm run validate:dist
+    - rm -rf "$CI_PROJECT_DIR/candidate"
+    - PDFJS_VIEWER_CANDIDATE_DIR="$CI_PROJECT_DIR/candidate" npm run test:pack
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - candidate/*.tgz
+      - candidate/*.sha256
 
 .browser:
   stage: browser
@@ -63,15 +69,3 @@ browser:
           ]
   script:
     - npm run test:browser:qualified -- "${BROWSER_GATE}"
-
-exact-pack:
-  stage: package
-  script:
-    - rm -rf "$CI_PROJECT_DIR/candidate"
-    - PDFJS_VIEWER_CANDIDATE_DIR="$CI_PROJECT_DIR/candidate" npm run test:pack
-  artifacts:
-    when: always
-    expire_in: 7 days
-    paths:
-      - candidate/*.tgz
-      - candidate/*.sha256

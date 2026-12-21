@@ -249,10 +249,8 @@ expect(
 const expectedEverythingCommands = [
   "validate",
   "test:compatibility",
-  "build",
-  "validate:dist",
-  "test:browser:qualified",
   "test:pack",
+  "test:browser:qualified",
 ];
 expect(
   pkg.scripts?.["test:browser:qualified"] === "node ./scripts/test-pdfjs-browser-matrix.mjs",

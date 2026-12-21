@@ -18,10 +18,15 @@ import { createMinimalPdf } from "./minimal-pdf.mjs";
 import { validateWebpackPdfjsFileUrls } from "./pdfjs-webpack-paths.mjs";
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const suppliedTarball = process.argv[2] ? resolve(process.argv[2]) : null;
+const args = process.argv.slice(2);
+const contractsOnly = args[0] === "--contracts-only";
+if (contractsOnly) args.shift();
+if (args.length > 2 || args.some(arg => arg.startsWith("--")))
+  throw new Error("Usage: npm run test:consumer -- [--contracts-only] [tarball [pdfjs-version]]");
+const [tarballArgument, requestedVersion] = args;
+const suppliedTarball = tarballArgument ? resolve(tarballArgument) : null;
 const tsc = process.platform === "win32" ? "tsc.cmd" : "tsc";
 const cssLoader = fileURLToPath(import.meta.resolve("css-loader"));
-const requestedVersion = process.argv[3];
 const outputRoot = await mkdtemp(resolve(tmpdir(), "pdfjs-viewer-consumer-"));
 const npmEnv = { ...process.env, npm_config_cache: resolve(tmpdir(), "kilo/npm-cache") };
 
@@ -111,10 +116,16 @@ try {
   if (requestedVersion === undefined) {
     // Pack once, then pass that same artifact to every isolated peer run.
     for (const version of qualifiedVersions) {
-      execFileSync(process.execPath, [fileURLToPath(import.meta.url), tarball, version], {
-        cwd: packageDir,
-        stdio: "inherit",
-      });
+      execFileSync(
+        process.execPath,
+        [
+          fileURLToPath(import.meta.url),
+          ...(contractsOnly ? ["--contracts-only"] : []),
+          tarball,
+          version,
+        ],
+        { cwd: packageDir, stdio: "inherit" },
+      );
     }
   } else {
     if (!qualifiedVersions.includes(requestedVersion))
@@ -123,6 +134,70 @@ try {
   }
 } finally {
   await rm(outputRoot, { recursive: true, force: true });
+}
+
+// Test public behavior before the broader bundler/worker permutations.
+async function checkViteContracts(root, pdfjsVersion) {
+  const label = `pdfjs-dist ${pdfjsVersion} / Chromium / standard / Vite packed consumer`;
+  const outDir = resolve(outputRoot, "vite");
+  const publicDir = resolve(root, "public");
+  const pageErrors = [];
+  let browser, server, page;
+  try {
+    const threePages = createMinimalPdf(3);
+    await mkdir(publicDir);
+    await writeFile(resolve(publicDir, "three-pages.pdf"), threePages);
+    await writeFile(resolve(publicDir, "one-page.pdf"), createMinimalPdf());
+    const config = {
+      configFile: false,
+      root,
+      logLevel: "warn",
+      build: { outDir, emptyOutDir: true },
+    };
+    await viteBuild(config);
+    const assets = await readdir(resolve(outDir, "assets"));
+    if (!assets.some(file => file.endsWith(".js")) || !assets.some(file => file.endsWith(".css")))
+      throw new Error("Vite production build did not emit JavaScript and CSS assets");
+    server = await vitePreview({ ...config, preview: { host: "127.0.0.1", port: 0 } });
+    browser = await chromium.launch();
+    page = await browser.newPage({ reducedMotion: "reduce" });
+    page.on("pageerror", error => pageErrors.push(error.message));
+    // Let the fixture replace a genuine PDF.js request before its response is available.
+    const pendingRequest = Promise.withResolvers();
+    await page.route("**/pending.pdf", route => pendingRequest.resolve(route));
+    await page.exposeFunction("waitForPendingPdf", async () => {
+      await pendingRequest.promise;
+    });
+    await page.exposeFunction("releasePendingPdf", async () => {
+      const route = await pendingRequest.promise;
+      await route.fulfill({ contentType: "application/pdf", body: threePages });
+    });
+    await page.goto(server.resolvedUrls.local[0]);
+    await page.waitForFunction(
+      () => document.documentElement.dataset.consumerResult !== undefined,
+      null,
+      {
+        timeout: 30_000,
+      },
+    );
+    const result = await page.evaluate(() => document.documentElement.dataset.consumerResult);
+    if (result !== "passed") throw new Error(result);
+    if (pageErrors.length) throw new Error("Unexpected browser error");
+    console.log(`${label}: navigation, replacement and custom binding contracts passed`);
+  } catch (error) {
+    const scenario = await page
+      ?.evaluate(() => document.documentElement.dataset.consumerScenario)
+      .catch(() => undefined);
+    throw new Error(
+      `${label} / ${scenario ?? "startup"}: ${[error.message, ...pageErrors].join("\n")}`,
+      {
+        cause: error,
+      },
+    );
+  } finally {
+    await browser?.close();
+    await server?.close();
+  }
 }
 
 // Use only the installed distribution and its exact display/worker pair.
@@ -150,6 +225,8 @@ async function qualifyConsumer(tarball, pdfjsVersion) {
   const nodeNextTsconfig = resolve(fixtures, "tsconfig.nodenext.json");
   execFileSync(tsc, ["-p", consumerTsconfig], { cwd: packageDir, stdio: "inherit" });
   execFileSync(tsc, ["-p", nodeNextTsconfig], { cwd: packageDir, stdio: "inherit" });
+  await checkViteContracts(resolve(fixtures, "vite"), pdfjsVersion);
+  if (contractsOnly) return;
 
   for (const cssImport of [
     "@unilarva/pdfjs-viewer/default-ui.css",
@@ -190,19 +267,6 @@ async function qualifyConsumer(tarball, pdfjsVersion) {
       throw new Error("Consumer bundle did not emit both JavaScript and CSS outputs");
   }
 
-  const viteOutput = resolve(outputRoot, "vite");
-  await viteBuild({
-    configFile: false,
-    root: resolve(fixtures, "vite"),
-    logLevel: "warn",
-    build: { outDir: viteOutput, emptyOutDir: true, sourcemap: true },
-  });
-  const viteFiles = await readdir(resolve(viteOutput, "assets"));
-  if (
-    !viteFiles.some(file => file.endsWith(".js")) ||
-    !viteFiles.some(file => file.endsWith(".css"))
-  )
-    throw new Error("Vite production smoke did not emit JavaScript and CSS assets");
   const browser = await chromium.launch();
   try {
     for (const variant of ["standard", "legacy"]) {

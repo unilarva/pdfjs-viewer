@@ -1912,6 +1912,13 @@ allowlist followed by a clean tarball installation. The pack audit enforces
 license/provenance metadata, adapted PDF.js CSS attribution,
 CSS and tarball size budgets, side-effect declarations, root exports, and private subpath rejection.
 Bundler/NodeNext typechecks and esbuild/Vite/Webpack builds resolve from that clean installation.
+Before the wider bundler smokes, the Vite custom consumer checks initial navigation, the
+order of ready state, `pdf:ready` and load settlement, superseded loading, and external control
+projection and teardown. It uses only the package-root API and `core.css` with Chromium and the
+installed standard PDF.js build. CI retains the exact tarball and checksum for diagnosis even
+if this check fails; the release workflow uploads failures separately from the publishable
+candidate. The broader packed-consumer smokes and browser matrix still cover the wider set of
+peers, build flavors, and browser projects.
 Sequential browser smokes pair the installed standard and legacy display modules with matching
 installed workers, explicitly load a generated visible PDF, observe `pdf:ready` and a successful
 load result, and verify worker construction, painted canvas pixels, and each separate CSS entry
@@ -2065,17 +2072,34 @@ npm run test:browser
 ```
 
 After the browser installation, `npm run test:everything` is the single complete local package
-gate. It runs source validation, both qualified PDF.js compatibility builds, the package build and
-installed-consumer checks for every exact peer, desktop Chromium/Firefox including CSP, mobile Chromium/Firefox,
-desktop/mobile WebKit through Docker, and the exact publishable-tarball gate. It intentionally
+gate. It runs source validation, both qualified PDF.js compatibility builds, and `test:pack`,
+which builds the package once, validates the distribution and declarations, and tests the exact
+publishable tarball against every peer. Then it runs desktop Chromium/Firefox including CSP,
+mobile Chromium/Firefox, and desktop/mobile WebKit through Docker. It intentionally
 requires Docker and does not install browsers or system dependencies itself.
 
 `npm run test:browser:qualified` installs each exact peer into isolated temporary storage
 and runs that complete browser matrix with both standard and legacy display/worker/font
 assets. An optional existing browser-script suffix, for example
 `npm run test:browser:qualified -- chromium:non-csp`, selects one engine group for CI.
+Failed cells retain Playwright output under `test-results/matrix-<peer>-<flavor>-<script>-*/`
+and CI HTML reports under the corresponding `playwright-report/` directory. The report names
+the project and failing test. Use the cell's printed rerun command and, optionally, pass a spec
+path or Playwright `--grep` after the second `--`. Use a spec path with the `csp` suffix so its
+existing `--grep=@csp` filter stays in effect:
+
+```sh
+npm run test:browser:qualified -- chromium --version=6.5.438 --flavor=legacy -- --grep "external navigation controls"
+```
+
 Ordinary browser commands continue using the development pin. The internal
 `PDFJS_VIEWER_TEST_PDFJS_ROOT` override also lets unit tests exercise a selected installation.
+
+After `npm run build`, `npm run test:consumer -- --contracts-only` packs the current
+distribution and runs just the installed declaration and Vite custom consumer checks for each
+exact peer. To diagnose a failed contract for a retained candidate and one peer, run
+`npm run test:consumer -- --contracts-only /path/to/candidate.tgz 6.5.438`. The error labels
+include the peer, browser, build flavor, and scenario.
 
 Installed-consumer qualification production-bundles real PDF.js display modules and
 matching workers with Vite and Webpack, rather than testing package UI imports alone.
