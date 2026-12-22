@@ -3,5 +3,6 @@
   "compilerOptions": {
     "paths": {}
   },
+  "files": ["./readme-quick-start.ts"],
   "include": ["./consumer.ts", "./vite/*.ts"]
 }

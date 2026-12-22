@@ -11,6 +11,11 @@ details in [`USAGE.md`](./USAGE.md) and UI contracts in
 this guide and [`DEVICE-COMPATIBILITY.md`](./DEVICE-COMPATIBILITY.md), so documentation
 links remain available to consumers of an installed release.
 
+- **Tracing an operation?** Start with [Core Procedures](#core-procedures).
+- **Moving code between owners?** Use the [Complete Owner Checklist](#complete-owner-checklist).
+- **Running tests or preparing a release?** See [Development And Contributing](#development-and-contributing)
+  and [Release And Distribution](#release-and-distribution).
+
 Every emitted TypeScript module has module-level TSDoc for its local role and audience.
 Use the headers to find implementation owners and this guide to understand their shared
 invariants. Keep both consistent with the implementation when moving a boundary.
@@ -48,12 +53,14 @@ invariants. Keep both consistent with the implementation when moving a boundary.
 - [Future Design Readiness](#future-design-readiness)
   - [Potential Facade Decomposition](#potential-facade-decomposition)
   - [Future Feature Readiness](#future-feature-readiness)
+  - [Deferred Tagged-PDF Reading View](#deferred-tagged-pdf-reading-view)
 - [Release And Distribution](#release-and-distribution)
   - [Publication Boundary](#publication-boundary)
   - [Security And Browser Qualification](#security-and-browser-qualification)
   - [Standalone Publication And CI](#standalone-publication-and-ci)
   - [Qualifying A New PDF.js Release](#qualifying-a-new-pdfjs-release)
 - [Development And Contributing](#development-and-contributing)
+  - [Rendering Benchmarks](#rendering-benchmarks)
 - [Mechanical Guardrails](#mechanical-guardrails)
 
 ## Lifecycle Hierarchy
@@ -227,11 +234,13 @@ and emits no runtime dependency.
   and location, suppresses panels without discarding open/selected state, stops continuous
   gestures, requests fullscreen while activation exists, and uses the existing view transaction
   to fit one page. Entry and exit coalesce resize work until the view transition settles.
+  Entry honors pending explicit page or point navigation, including to a spread's second page.
   An explicit presentation-page anchor, updated only by intentional navigation, governs resize,
   delayed measurement, scroll anchoring, and deferred view scrolling. Exit restores ordinary
-  layout/fit/scale and same-page location at the page reached, releases panel suppression and focus,
-  and reconciles rendering/navigation. When fullscreen and presentation coexist, exiting or losing
-  either exits both. Replacement, close, host deactivation, root disconnection, and destroy
+  layout/fit/scale and the location reached, unless newer navigation takes precedence while exit
+  waits for geometry. It then releases panel suppression, restores focus, and reconciles rendering.
+  When fullscreen and presentation coexist, exiting or losing either exits both.
+  Replacement, close, host deactivation, root disconnection, and destroy
   invalidate stale mode work before asynchronous fullscreen settlement can publish state.
 - Presentation input bypasses continuous pointer scrolling. `PresentationInputController`
   translates keyboard, vertically dominant wheel deltas with cooldown, tap zones, bounded vertical
@@ -345,13 +354,10 @@ Four public contracts define stable extension points for capabilities that can g
 
 ### UI And Stylesheet Ownership
 
-`renderPdfjsViewerUi()` is a pure escaped string renderer. The `"default"` variant emits
-the package-themed `.pdf-default-ui` shell; the `"custom"` variant emits neutral
-`.pdf-custom-ui` structure for host styling. Browser-generated default markup is viewer-owned.
-SSR or otherwise host-rendered markup is host-owned and is hydrated through custom UI mode.
-Standalone rendering requires a non-empty instance-unique `id`; constructor generation supplies
-the viewer ID internally. Constructor UI options are discriminated: labels/formatters are shared,
-while direction/control/sidebar composition belongs only to default mode.
+The viewer creates and owns its default shell. The host owns shells it supplies, including HTML
+from the pure `renderPdfjsViewerUi()` renderer; custom mode binds to those shells without adopting
+them. Keep shell ownership separate from the renderer's `variant` option. See the
+[markup factory and binding contract](./CUSTOMIZATION.md#pre-render-and-bind-ui-markup).
 The optional document-information action and dialog are controlled by
 `ui.controls.documentInformation` in default mode only. Custom and headless shells do not expose
 information bindings or stable information-dialog hooks; they call the facade's detached metadata
@@ -405,6 +411,11 @@ viewer state nor choose destinations or commit history. Document replacement res
 press state; the viewer scope removes listeners on destroy or construction rollback. With no bound
 controls, there is no controller. Generated labels still refresh through the existing default UI
 text path; direct bindings keep caller-provided labels and structure.
+
+`generated-ui-options.ts` normalizes package labels and formatter callbacks at construction.
+Package presenters consume the resulting text snapshot and refresh when it is replaced through
+[`setUiText()`](./CUSTOMIZATION.md#customize-and-localize-the-ui). Locale policy stays out of
+document, search, and layout models.
 
 `core.css` is the functional viewer-surface contract: page geometry, annotations, XFA, text layers,
 selection/search overlays, pinch behavior, sidebar-panel hidden state, thumbnail-canvas sizing,
@@ -560,13 +571,6 @@ replacement/close/destroy callbacks publish nothing.
 Renderer callbacks wake a private document-identity waiter; public DOM events are output-only and
 cannot advance lifecycle state when redispatched by a consumer. Close finalization is also guarded
 by load-request identity so a newer explicit load wins over an older teardown settlement.
-
-Localization is immutable construction input normalized before stateful setup. The private
-`generated-ui-options.ts` owner resolves static package-authored text into the completed label
-set and runtime-derived search and zoom text into completed formatter callbacks. Generated
-markup alone owns its `dir` attribute, while both generated and custom UI presentation use the
-same normalized labels and formatters. This keeps locale policy out of document/search/layout
-owners.
 
 Replacement and teardown follow this order:
 
@@ -1005,6 +1009,19 @@ full-page canvas growth; the renderer stays device-agnostic and uses the selecte
     The immutable `behavior.reduceRenderingWhenDocumentHidden` option can remove document
     visibility from this conjunction for consumers that intentionally warm hidden documents.
 
+#### Raster Continuity And Cancellation
+
+Visible zoom placeholders remain budget-accounted through successive zoom changes. Grace expiry
+uses normal visibility, readiness, and pin reconciliation: offscreen placeholders may be evicted,
+but needed visible output stays until atomic replacement. Explicit scale changes reuse surfaces
+like transient zoom; rotation and topology changes do not. Direct attached rendering cannot
+preserve pixels it is overwriting.
+
+Canvas cancellation rejects the PDF.js task, but the scheduler keeps its physical slot and resources
+until rejection settles. Geometric font preparation can stop waiting on abort even though a PDF.js
+worker may continue an uncancellable `getOperatorList()` request. Admission, cancellation, and
+settlement events expose the renderer lifecycle, not worker termination.
+
 ### Thumbnail Rendering
 
 1. `DocumentThumbnails` creates one page item and attached zero-backing-store canvas for every
@@ -1225,8 +1242,9 @@ Consumer page chrome uses this layout-owned value rather than renderer-owned PDF
 variables, so it cannot lag between transient-transform removal and replacement bitmap commit.
 Canonical page dimensions and row gaps retain fractional CSS pixels so their geometry remains
 continuous with the transform-only phase; integer rounding is confined to raster backing stores.
-`DocumentRenderer` and presentation settlement publish PDF.js geometry variables but never rewrite
-canvas or wrapper CSS dimensions, which remain exclusively owned by `DocumentView`.
+`DocumentView` owns canonical wrapper geometry. `DocumentRenderer` owns the canvas CSS dimensions
+that account for backing-store quantization, including for old-scale placeholders. Those dimensions
+do not feed back into wrapper or overlay layout.
 
 The transient phase is transform-only. Gesture start snapshots invariant container and anchor-row
 geometry and disables content transitions. Continuous pinch, touchpad, and slider samples coalesce
@@ -1322,6 +1340,8 @@ settled before capturing the second departure; history never retains an animatio
 
 ### Forms, Layers, And Printing
 
+#### Form Presentation And XFA
+
 `DocumentPresentation` is the only extension point for annotation-derived and XFA page interaction.
 Its pure-XFA branch consumes `DocumentFormState` for live annotation storage and dirty/reset/export policy while retaining exact surface lifetime,
 safe links, focus pinning, and in-place viewport updates with the AcroForm branch without conflating
@@ -1343,6 +1363,8 @@ provider. `DocumentPrint` materializes a fresh mutable structure for every page,
 contain scale, and creates the render viewport at `96 / 72 * containScale` in exact sheet slots;
 ordinary pages use sequential canvas rendering and encoded sheet images.
 
+#### Print Admission And Snapshots
+
 The facade reserves one controlled print attempt synchronously with a first-wins identity before
 permission or geometry work; concurrent controlled calls return cancelled without duplicate PDF
 work. Document invalidation releases that admission for a successor while stale `finally` blocks
@@ -1353,6 +1375,8 @@ layer visibility, AcroForm print storage, pure-XFA values, and their correspondi
 identity-validated job snapshot before events, exclusive-raster acquisition, or page work. Later
 form, layer, or geometry changes belong to the next job and diagnostics identify the exact admitted
 revisions. A pre-aborted caller or document signal is rejected before either admission stage.
+
+#### Layer Transactions
 
 Optional-content groups require a separate `DocumentLayers` owner. It must own the
 detached hierarchy, visibility mutation and revision, PDF.js optional-content
@@ -1374,70 +1398,9 @@ and invalidation safeguards. Dependency correctness is caller-attested, not infe
 positions or operator-list scans. Managed raster estimates exclude PDF.js internal resources;
 OCG count never multiplies canvas-memory budgets.
 
-The opt-in generic OCG benchmark is `node scripts/benchmark-ocg.mjs --repeat-each=3`.
-Use `PDFJS_VIEWER_OCG_DEPENDENCIES=registered` to exercise complete dependency maps;
-`PDFJS_VIEWER_OCG_BASELINE_REF=<git-ref>` benchmarks a frozen committed module without
-changing the worktree. Generated ordinary and 2/6/12-alternative 240-page fixtures include
-shared-page, multipage, radio-group and unknown-dependency cases. Each run retains raw
-diagnostics, semantic render/cancel counts and timing summaries under `test-results/ocg-*`.
-Timings are descriptive and include instrumentation/host contention, not brittle acceptance
-thresholds. The benchmark does not isolate PDF.js operator-list or internal-memory costs.
+See [Rendering Benchmarks](#rendering-benchmarks) for reproducible layer and raster probes.
 
-For representative consumer documents, the same harness accepts an external PDF without
-copying it into this repository or imposing document-specific semantics:
-
-```sh
-PDFJS_VIEWER_BENCHMARK_PDF=/absolute/path/example.pdf \
-PDFJS_VIEWER_BENCHMARK_PAGES=6,7 \
-node scripts/benchmark-ocg.mjs --project=chromium --project=firefox --repeat-each=3 --retries=0
-```
-
-Pages are physical, 1-based, and default to page 1. Each case compares native and geometric
-viewer font policies with default balanced scheduling at DPR 1, then destroys the viewer
-and renders the same page with bare native PDF.js at matching raster dimensions and annotation
-mode. Separate fresh documents measure cold raster, warm raster, warm all-OCGs-hidden raster,
-and explicit operator-list acquisition with operation counts. The operator probe never warms
-the measured cold raster. Only this test harness enables PDF.js `pdfBug` statistics; production
-does not. `Page Request` ends at display readiness, not completion of every operator-list chunk;
-`Rendering` includes streamed-resource waits and scheduling, not just canvas execution.
-
-`PDFJS_VIEWER_BENCHMARK_CONCURRENCY=1` and `PDFJS_VIEWER_BENCHMARK_BUFFER=0` independently
-override existing profile knobs to diagnose contention; neither changes production defaults.
-`PDFJS_VIEWER_BENCHMARK_MODULE=/absolute/frozen/index.js` compares an existing frozen build.
-Raw reports retain lifecycle/layer/render logs, acquisition/font/task/commit timings, explicit
-operator-list timings, and bare-render timings. Summaries include module and PDF SHA-256,
-browser version in raw reports, min/median/max, profile knobs, and sample counts.
-
-The viewer runs before bare PDF.js, and resource/OS caches are not reset, so do not interpret
-their ratio as isolated framework overhead or Firefox's built-in viewer performance. Hidden
-layers still require PDF.js processing; all-hidden rendering is not an equivalent unlayered
-document. Inspect per-page operations and cold/warm differences before considering generator
-or upstream PDF.js work. Never filter hidden operators or monkeypatch PDF.js to manufacture
-better timings. These probes do not measure isolated worker CPU, GPU time, or PDF.js heap.
-Private PDFs and generated reports remain outside published fixtures and package artifacts.
-
-The same external-PDF command supports `PDFJS_VIEWER_BENCHMARK_ZOOM=1` for bitmap continuity:
-only that opt-in probe holds a replacement render's settlement past the 1200 ms placeholder
-grace deadline and checks original canvas retention and exactly one replacement task. It
-tests both wheel gestures and explicit zoom. `PDFJS_VIEWER_BENCHMARK_SCROLL=1` records real
-fast scroll events, admission/cancellation stages, and final-target raster latency in native
-and geometric font modes, without artificial delays. Its five jumps span 35-75% of physical
-pages; actual frame times and cached-target state are recorded rather than assumed.
-
-Visible zoom placeholders remain budget-accounted until atomic replacement, including
-successive zoom invalidations. Grace expiry delegates to normal visibility/readiness/pin
-reconciliation, so it can evict unneeded offscreen placeholders without clearing an ordinary
-visible one. Explicit scale changes reuse surfaces and request the same retention as transient
-zoom; this does not extend to rotation/topology changes. Direct attached rendering remains
-an explicitly different budget strategy and cannot preserve pixels it is overwriting.
-
-Canvas cancellation rejects the active PDF.js render task rather than waiting for a complete
-raster. The scheduler still owns its physical slot/resources until that rejection settles.
-Geometric font preparation races its caller's abort signal and can settle without waiting
-for an abandoned `getOperatorList()` request; the PDF.js worker may nevertheless continue
-that uncancellable request and contend with newer work. Admission/cancellation/settlement
-events expose the renderer lifecycle, not proof of worker termination. Never free physical
-canvas ownership early to disguise this distinction.
+#### Native Print Planning And Preparation
 
 The facade reads catalog `PageLayout` once through `catalog-page-layout.ts` and hands its two
 projections to `DocumentView`: viewer topology and print preference. Neither `DocumentView` nor
@@ -1491,14 +1454,15 @@ content wrapper inside the portrait transport sheet. Pixel area, final-on-sheet 
 spread parity, and logical result orientation remain unchanged. Duplex guidance follows logical rather
 than transport orientation: long-edge flipping for portrait and short-edge flipping for landscape.
 
-Each rendering profile owns nested print workload limits and shared top-level raster/canvas limits.
-The 24-million-pixel/8,192-pixel built-ins therefore apply equally to main pages, thumbnails, and print.
-Top-level `memoryLimitMiB` is the one phase-aware package-controlled print raster envelope and is copied into
-the immutable internal print snapshot: preparation is retained
-compressed PNG Blob sources plus reused sheet/page scratch and the larger of annotation or encoding scratch;
-invocation is retained Blob sources plus decoded final image backing. The larger phase and safety margin determine admission. Blob sources remain retained through the native print lifecycle
-so cross-browser image loading cannot outlive their object URLs; source page and sheet scratch canvases are reused,
-not retained per PDF page. Actual encoded sizes vary by content and recompute this same envelope after every sheet.
+The active [rendering profile](./USAGE.md#rendering-profiles) supplies `maxCanvasPixels` and
+`maxCanvasDimension` for main pages, thumbnails, and native print, plus nested print workload limits.
+The immutable print snapshot also captures the profile's `memoryLimitMiB`. Preparation accounts for
+retained PNG Blobs, reusable page and sheet canvases, and the larger of annotation or encoding scratch;
+invocation accounts for retained Blobs and decoded final images. The larger phase plus its safety
+margin sets admission, and the budget is recalculated from actual encoded sizes after each sheet.
+The Blobs and their object URLs remain available through the native print lifecycle.
+
+#### Replacement Pages And Browser-Source Output
 
 For `pageSources: "display"`, the facade captures a selected-page source scope synchronously
 before permission/geometry awaits and submission logs/UI events. Later live-map revisions do
@@ -1551,6 +1515,8 @@ work must obey it. This ownership is separate from the earlier native source-sco
 retained native images and window-owned browser Blob URLs, which keep their existing
 child-close retention after navigation.
 
+#### Exclusive Raster Ownership
+
 PDF.js caches, browser internals, and
 GPU resources are excluded. The facade captures profile identity, revision, and immutable limits for each
 preflight/job. Preflight itself is observational. After exclusive admission drains physical work, `DocumentPrint`
@@ -1566,6 +1532,8 @@ Public controlled-print failures preserve their admission cause: `too-many-sheet
 PNG Blob growth, and annotation resource overage; `too-large` is reserved for structural XFA or canvas
 dimension/pixel impossibility. The generated and custom-dialog owner maps these three discriminants to its
 sheet formatter, memory label, and generic structural-unavailable label respectively.
+
+#### Print Route And Setup
 
 The private pure `print-route.ts` boundary resolves `off`, compatibility-supported controlled
 native, browser source, and adapter routes. Constructor setup ownership, print-button actions,
@@ -1584,18 +1552,12 @@ progress during preparation, and sends requested/resolved DPI, estimates, exceed
 count, and actual retained bytes to the opt-in structured debug logger.
 Generated setup exposes 300 and 600 DPI targets while the direct numeric API retains its 72-600 range;
 permission and resource admission may resolve either target downward.
-Each explanatory string is rendered directly below and referenced by its owning control. The dialog
-uses a stable viewport-relative top anchor, grows downward, and scrolls at its height bound rather than
-recentring controls as conditional fields, guidance, or feedback appear. Open/close motion remains
-disabled under reduced-motion preference.
-Each conditional control is the immediate sibling of its owner in one wrapping row. Primary rows contain
-Pages with Page range and Sheet with custom dimensions. Advanced rows contain Pages per sheet with First
-page side, Orientation, and Page scaling with Quality. A user change to Automatic spreads or Two pages
-resets Orientation to Automatic before preflight; subsequent explicit orientation changes remain valid.
-Generated help uses quoted option labels, while application-owned translation markup may use its own
-safe inline formatting without being overwritten by the setup owner.
-The setup owner intercepts Enter only for its three editable inputs, preserves IME composition, and
-blurs the input instead of submitting. Select and button keyboard semantics remain native.
+The [print setup UI contract](./CUSTOMIZATION.md#print-setup-ui) covers generated layout, help,
+and custom bindings. Switching to Automatic spreads or Two pages resets Orientation to Automatic
+before preflight; a later explicit orientation change wins. Enter blurs an editable input instead
+of submitting, without interrupting IME composition or changing native select/button behavior.
+
+#### Native Print Handoff And Capabilities
 
 At invocation, the top-document print root, constructed stylesheet, and Blob URLs transfer to the sole `NativePrintCoordinator` for the
 same-origin top-level `Window` (or the local window below a cross-origin ancestor).
@@ -1842,6 +1804,35 @@ owners, exact page/surface identities, rendering/print planners, runtime text re
 qualified PDF.js boundary. The largest deliberate gaps are semantic/tagged structure, editable
 annotation security and persistence, page-DOM virtualization, and multi-document ownership.
 
+**Wake-lock status:** Consider a quiet, localized status next to the generated selector to distinguish
+an active lock from a temporary release, lack of browser support, or a denied request. Derive it from
+[`ViewerScreenWakeLock`](#screen-wake-lock) without a second caller or repeated live announcements.
+Keep `state.screenWakeLock` as the requested policy; expose a separate optional status only if custom
+UI needs it.
+
+### Deferred Tagged-PDF Reading View
+
+A standalone prototype demonstrated an opt-in, read-only view for a subset of well-tagged PDFs.
+The demo was removed after evaluation. There is no package implementation or public API commitment.
+
+- **Approach:** Only on request, walk pages in page order and match `getStructTree()` content IDs
+  to the marked items from `getTextContent({ includeMarkedContent: true })`. Project headings and
+  paragraphs into native HTML in tag order, independent of page rendering, and return to the same
+  visual page on close. Decline untagged PDFs and unsupported structures rather than guessing or
+  silently omitting content. No PDF.js viewer-layer helpers were needed, but identifying decorative
+  artifacts relied on the undocumented `tag` field on marked-content items. Requalify that behavior
+  through the package's PDF.js compatibility boundary if revisited.
+- **Evidence:** Chromium, Firefox, and WebKit checks passed with the standard builds of PDF.js
+  `6.4.299` and `6.5.438`. A two-column fixture used a different paint order from its tag order and
+  exposed the next page's heading without drawing the page. Checks also covered cancellation,
+  replacement, and unsupported input. These were browser accessibility snapshots and focus checks,
+  not real screen-reader testing.
+- **Before shipping:** Try representative tagged PDFs with real screen readers. Verify heading
+  navigation and continuous reading across pages, measure time and memory on dense documents, and
+  define how unsupported structures are reported. If links or forms are in scope, establish focus
+  behavior without duplicate tab stops. Keep preparation tied to the current document and off the
+  normal loading path.
+
 ## Release And Distribution
 
 ### Publication Boundary
@@ -1857,7 +1848,7 @@ and fails on missing `TextLayer`, `AnnotationLayer`, `XfaLayer`, `AnnotationStor
 Compatibility tests install that exact peer independently for both module trees. The peer range
 must not widen until the same matrix passes for every newly admitted release.
 
-The 2026-11-05 qualification retained both releases after all four version/build
+As historical evidence, the 2026-11-05 qualification retained both releases after all four version/build
 combinations passed desktop and mobile Chromium, Firefox, and Docker WebKit,
 including CSP and native/geometric font tests: 5,852 browser passes and 232 existing
 optional/engine skips, with no failures. Shared source unit tests and strict installed
@@ -1892,11 +1883,10 @@ documented in `DEVICE-COMPATIBILITY.md`; unmatched classes use source fallback w
 
 ### Standalone Publication And CI
 
-This is the standalone public package repository. Publication metadata and links target
-this project. `.github/workflows/ci.yml` and `.gitlab-ci.yml` are
-parallel standalone CI definitions with equivalent logical gates; syntax, caches, scheduling, and
-artifact presentation are platform-specific. Both use the official Playwright image for all
-browser gates, including desktop and mobile Chromium, Firefox, and direct WebKit execution.
+`.github/workflows/ci.yml` and `.gitlab-ci.yml` define standalone CI. Their browser matrix jobs
+use the official Playwright image for desktop and mobile Chromium, Firefox, and direct WebKit
+execution. GitHub's exact-pack job instead installs Chromium on the runner. Tag qualification
+installs Chromium and Firefox on the runner and runs WebKit through Docker.
 
 Contributor tooling declares Node `>=22.13.0`; CI covers the minimum and current
 supported lines where appropriate. `.github/workflows/release.yml` runs only for version tags,
@@ -1979,19 +1969,13 @@ together. Every retained release must still pass qualification.
    change is required so the actual full package, browser, tarball, and clean-consumer suites use
    the candidate; it is not a compatibility
    declaration until all evidence below passes.
-5. Run the package typecheck, unit suite, compatibility suite, build, dist consumer,
-   `npm pack` gate against that branch. Run focused browser behavior
-   tests for real text, annotations, forms, optional content, XFA, display rendering, and
-   native printing.
-   Include `tests/browser/font-geometry.spec.ts` with geometric mode enabled and
-   disabled, especially transparent/grouped pages and cleanup. Repeat with the
-   matching legacy display/worker using `PDFJS_VIEWER_TEST_LEGACY=1`; successful
-   capability checks alone do not qualify the opt-in font behavior.
-6. Run Chromium, Firefox, strict CSP, and Docker WebKit qualification. Exercise the
-   candidate through a tarball installed by a clean sample consumer application. If native printing is
-   relevant to the release, complete physical native-print qualification on the supported
-   browser/platform combinations.
-7. Revert the provisional qualification branch on any failure. When every check passes,
+5. Run the [complete package gate](#development-and-contributing) with `npm run test:everything`.
+   Review real text, annotations, forms, optional content, XFA, rendering, and native print coverage.
+   In both display builds, include `tests/browser/font-geometry.spec.ts` with geometric mode on and
+   off, especially transparent/grouped pages and cleanup. Successful capability checks alone do
+   not qualify the opt-in font behavior. When native printing is relevant, qualify it on the
+   supported physical browser/platform combinations; the automated gate cannot do that.
+6. Revert the provisional qualification branch on any failure. When every check passes,
    retain it, document the evidence, keep CI matrix behavior driven by the peer union
    rather than literals, and update release documentation, changelog, package metadata,
    and release notes before publishing. The retained qualified list is the public
@@ -2113,7 +2097,9 @@ Ordinary browser commands continue using the development pin. The internal
 
 After `npm run build`, `npm run test:consumer -- --contracts-only` packs the current
 distribution and runs just the installed declaration and Vite custom consumer checks for each
-exact peer. To diagnose a failed contract for a retained candidate and one peer, run
+exact peer. The declaration checks compile the single TypeScript block under **Quick Start**
+in the packed README along with the other fixtures, against the installed package exports.
+To diagnose a failed contract for a retained candidate and one peer, run
 `npm run test:consumer -- --contracts-only /path/to/candidate.tgz 6.5.438`. The error labels
 include the peer, browser, build flavor, and scenario.
 
@@ -2134,9 +2120,45 @@ Use `npm run test:browser:chromium` for a fast check, `npm run test:browser:mobi
 individual synthetic-touch projects. `npm run test:browser:mobile:webkit:docker` runs the
 mobile WebKit project through the local Playwright container. `npm run test:browser:all` runs every
 configured evergreen engine, and `npm run test:pack` validates and installs the exact
-publishable tarball in a clean consumer. The tag-triggered GitHub Trusted Publishing workflow
-checks tag/version equality, qualifies and checksums one candidate without OIDC publication
-permission, then revalidates and publishes that exact artifact in a separate protected job.
+publishable tarball in a clean consumer. For tag-triggered publication, see
+[Standalone Publication And CI](#standalone-publication-and-ci).
+
+### Rendering Benchmarks
+
+Run `node scripts/benchmark-ocg.mjs --repeat-each=3` for ordinary and 2/6/12-alternative,
+240-page fixtures covering shared pages, multipage layers, radio groups, and unknown dependencies.
+Set `PDFJS_VIEWER_OCG_DEPENDENCIES=registered` to exercise complete dependency maps, or
+`PDFJS_VIEWER_OCG_BASELINE_REF=<git-ref>` to compare a committed module without changing the worktree.
+Runs retain raw diagnostics, render/cancel counts, and summaries under `test-results/ocg-*`.
+
+To benchmark a representative external PDF without adding it to the repository:
+
+```sh
+PDFJS_VIEWER_BENCHMARK_PDF=/absolute/path/example.pdf \
+PDFJS_VIEWER_BENCHMARK_PAGES=6,7 \
+node scripts/benchmark-ocg.mjs --project=chromium --project=firefox --repeat-each=3 --retries=0
+```
+
+Pages are physical, 1-based, and default to page 1. Compared cases use native and geometric viewer
+font modes with balanced scheduling at DPR 1, then bare native PDF.js at matching raster dimensions
+and annotation mode. Fresh documents separate cold, warm, all-OCGs-hidden, and explicit
+operator-list probes. Only the test harness enables PDF.js `pdfBug` statistics: `Page Request` ends
+at display readiness, while `Rendering` also includes streamed-resource waits and scheduling.
+
+- `PDFJS_VIEWER_BENCHMARK_CONCURRENCY=1` and `PDFJS_VIEWER_BENCHMARK_BUFFER=0` isolate contention
+  without altering production defaults; `PDFJS_VIEWER_BENCHMARK_MODULE=/absolute/frozen/index.js`
+  selects an existing build.
+- `PDFJS_VIEWER_BENCHMARK_ZOOM=1` holds replacement settlement past the 1200 ms placeholder grace
+  period and checks original canvas retention and exactly one replacement task for wheel and explicit
+  zoom. `PDFJS_VIEWER_BENCHMARK_SCROLL=1` records five fast jumps spanning 35-75% of the document,
+  including actual frame times, cached-target state, admission/cancellation, and final raster latency.
+
+Reports record stage timings, operation counts, browser version, input hashes, profile settings, and
+sample counts. Timings are descriptive, not acceptance thresholds: the viewer runs first, caches are
+not reset, and hidden layers still cost PDF.js processing. Ratios do not isolate framework overhead,
+Firefox's viewer performance, worker CPU, GPU time, or PDF.js heap. Inspect cold/warm runs and per-page
+operations rather than filtering hidden operators or patching PDF.js. Keep private PDFs and reports out
+of published fixtures and package artifacts.
 
 ## Mechanical Guardrails
 

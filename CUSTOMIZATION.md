@@ -17,6 +17,7 @@ in [USAGE.md](./USAGE.md).
   - [Generated annotation markup](#generated-annotation-markup)
   - [Zoom-limit feedback](#zoom-limit-feedback)
 - [Customize and localize the UI](#customize-and-localize-the-ui)
+  - [Pre-render and bind UI markup](#pre-render-and-bind-ui-markup)
   - [Default sidebar, outline, thumbnails, attachments, and layers](#default-sidebar-outline-thumbnails-attachments-and-layers)
 - [Generated controls and accessibility](#generated-controls-and-accessibility)
   - [Screen Wake Lock controls](#screen-wake-lock-controls)
@@ -130,7 +131,7 @@ markup, or the equivalent elements supplied through `uiBindings`:
 | In-document history                                | `.pdf-navigation-history-back-btn`, `.pdf-navigation-history-forward-btn` / `navigationHistory.back`, `navigationHistory.forward`                                                                  | Optional buttons may be placed anywhere; the viewer owns `disabled` and `aria-disabled`                                                                                   |
 | Fullscreen                                         | `.pdf-fullscreen-toggle-btn` / `fullscreen.toggle`                                                                                                                                                 | The viewer owns `disabled`, `aria-disabled`, and `aria-pressed`; active/inactive text remains host-owned in custom UI                                                     |
 | Presentation                                       | `.pdf-presentation-toggle-btn`, `.pdf-presentation-controls`, `.pdf-presentation-previous-btn`, `.pdf-presentation-next-btn`, `.pdf-presentation-exit-btn` / matching `presentation` bindings      | The viewer owns availability, pressed state, transient-toolbar semantics, and presentation navigation                                                                     |
-| Search                                             | `.pdf-search-toggle-btn`, `.pdf-search-panel` / `search.toggle`, `search.panel`                                                                                                                    | Explicit `search.input`, `search.previous`, `search.next`, `search.count`, and `search.close` descendants use selector fallback                                           |
+| Search                                             | `.pdf-search-toggle-btn`, `.pdf-search-panel` / `search.toggle`, `search.panel`                                                                                                                    | See [Custom panels and progress](#custom-panels-and-progress) for search descendants                                                                                      |
 | Sidebar views                                      | `.pdf-sidebar-toggle-btn`, `.pdf-sidebar`, `.pdf-sidebar-primary-views`, `.pdf-sidebar-more-toggle`, `.pdf-sidebar-more-menu` / matching `sidebar` bindings                                        | `outline.content`, `thumbnails.content`, `attachments.content`, and `layers.content` supply view mounts; `sidebar.close` is optional                                      |
 | Menu                                               | `.pdf-menu-toggle-btn`, `.pdf-menu-panel` / `menu.toggle`, `menu.panel`                                                                                                                            | `.pdf-menu-close-btn` is optional inside the panel                                                                                                                        |
 | Text selection                                     | `.pdf-text-selection-toggle-btn` / `menu.textSelectionToggle`                                                                                                                                      | Uses `aria-pressed`; may be placed in the menu or elsewhere                                                                                                               |
@@ -234,12 +235,8 @@ descendant classes documented below may be styled or inspected but must not be m
 Direct bindings are runtime type-checked. In particular, navigation and action controls use
 their corresponding `HTMLButtonElement`, `HTMLInputElement`, or `HTMLAnchorElement` types;
 `documentProgress` must be an `HTMLProgressElement`; and `printSetup.dialog` must be an
-`HTMLDialogElement`. A custom controlled-print dialog must contain every descendant in
-`PDFJS_VIEWER_UI_HOOKS.printSetup`, including its form, conditional wrappers, status and
-guidance regions, native progress element, close/cancel/source buttons, and submit controls.
-Using `renderPdfjsViewerUi({ id: "invoice-viewer", variant: "custom" })` or
-`createPdfjsViewerUi({ id: "invoice-viewer", variant: "custom" })` is the simplest way to obtain a complete neutral
-shell before applying host styles.
+`HTMLDialogElement`. See [Print setup UI](#print-setup-ui) for the full dialog binding contract
+and [Pre-render and bind UI markup](#pre-render-and-bind-ui-markup) for a ready-made shell.
 
 CSS customization has three supported categories:
 
@@ -261,6 +258,13 @@ border-radius overrides apply to close buttons too.
 The viewer writes geometry variables such as `--pdf-page-scale`, `--scale-factor`,
 `--user-unit`, and `--total-scale-factor` on page wrappers. Consumers may read them for
 scale-aware decoration but must not assign or remove them.
+
+#### Page-number input
+
+Enter submits a valid 1-based page number. While an input method is composing text, Enter does
+not navigate. Leaving the field without submitting discards the draft and restores the viewer's
+page display. Let the viewer handle these events on a bound input; use `navigateToPage()` for a
+fully host-owned control.
 
 ### Functional text-layer CSS
 
@@ -370,8 +374,8 @@ interactive form controls remain usable.
 
 ### Zoom-limit feedback
 
-When a pinch or Ctrl/Command-wheel gesture exceeds the configured zoom range, the viewer
-creates a non-interactive, `aria-hidden` feedback overlay. `default-ui.css` styles it;
+When a pinch, one-finger touch zoom, or Ctrl/Command-wheel gesture exceeds the configured zoom
+range, the viewer creates a non-interactive, `aria-hidden` feedback overlay. `default-ui.css` styles it;
 custom and headless integrations can use the exported `zoomLimitHint`, `zoomLimitHintIn`,
 and `zoomLimitHintOut` state classes. Reduced-motion preferences are respected.
 
@@ -417,26 +421,26 @@ Each call is a replacement, not a merge: omitted entries immediately revert to t
 English defaults. The viewer updates generated package markup and current package-owned
 feedback in place; it does not recreate dialogs, alter form values or focus, refetch document
 information, restart search/thumbnail/print work, or change application-owned custom markup.
-The generated `variant: "custom"` shell remains package-owned when the viewer created it;
-independently supplied `ui: "custom"` markup is always host-owned and is not rewritten.
 For package-generated controls, semantic labels update the appropriate visible text, `title`,
 `aria-label`, and placeholder attributes automatically. Custom-markup consumers retain ownership
 of those static attributes and may update them with their own localization system.
 
-`renderPdfjsViewerUi(options)` is also exported for applications that need to render the
-package markup before constructing `PdfjsViewer`, for example as part of a server-rendered
-response. Its return value is trusted package-generated markup intended for that rendering
-pipeline; ordinary browser setup should let `PdfjsViewer` create its UI rather than assigning
-the string through `innerHTML`. Its `variant` is `"default"` when omitted and emits
-`.pdf-default-ui` for use with `default-ui.css`; `variant: "custom"` emits the neutral
-`.pdf-custom-ui` shell for use with `core.css` plus host layout/control CSS. Both variants
-expose empty search and menu extension slots through `PDFJS_VIEWER_UI_HOOKS.extensions`.
-Both standalone factories require a non-empty, instance-unique `id`; it prefixes generated
-IDs and radio names. Constructor-generated default UI supplies its unique `viewerId`
-automatically. `createPdfjsViewerUi(options, ownerDocument?)` returns the corresponding `HTMLElement`
-without using an HTML parsing sink when explicit browser-side creation is useful.
-After generated or server-rendered UI is present, compose host-owned controls with ordinary
-DOM operations:
+### Pre-render and bind UI markup
+
+Use `renderPdfjsViewerUi(options)` for escaped HTML in a server-rendered response. In the browser,
+let the viewer generate its own UI, or use `createPdfjsViewerUi(options, ownerDocument?)` to create
+an `HTMLElement` without parsing HTML. Both helpers require a non-empty, instance-unique `id` to
+prefix generated IDs and radio names. Constructor-generated UI uses the viewer ID.
+
+The helper's `variant` controls the shell, not how the viewer binds it. `"default"` (the default)
+emits `.pdf-default-ui` for `default-ui.css`; `"custom"` emits `.pdf-custom-ui` for `core.css` plus
+host styles. To bind a shell from either helper, place it in the document and construct the viewer
+with `ui: "custom"`. `ui: "default"` creates a new shell instead of adopting the existing one.
+Pre-rendered controls remain host-owned, including their static labels. Set those labels when
+generating the shell or update them in the host; `setUiText()` updates only package-owned text.
+
+Both variants expose empty search and menu extension slots through `PDFJS_VIEWER_UI_HOOKS.extensions`.
+After the shell is present, append host-owned controls with ordinary DOM operations:
 
 ```ts
 import { PDFJS_VIEWER_UI_HOOKS, PdfjsViewer } from "@unilarva/pdfjs-viewer";
@@ -678,12 +682,7 @@ requirement for fully structured accessible PDF content should evaluate document
 assistive technologies against that limitation rather than inferring content conformance from
 the accessibility of the viewer chrome.
 
-The viewer owns panel state. Consumers do not need to observe events or update attributes:
-opening removes the native `hidden` attribute and `inert`, sets `data-open="true"`, and sets
-`aria-hidden="false"`; closing restores `hidden` and `inert`, sets `data-open="false"`, and
-sets `aria-hidden="true"`. Custom CSS should treat `[hidden]` as the authoritative hidden
-state, for example `.my-panel[hidden] { display: none; }`. `data-open` is available for
-optional transitions or other open-state styling, but is not required for basic hiding.
+See the [custom UI contract](#custom-ui-contract) for managed panel attributes and styling.
 
 Programmatic smooth scrolling becomes immediate when `prefers-reduced-motion: reduce` matches; set
 `respectReducedMotion: false` only when the host intentionally controls motion itself.
@@ -693,7 +692,8 @@ Programmatic smooth scrolling becomes immediate when `prefers-reduced-motion: re
 For custom search UI, `.pdf-search-panel` is the discovered panel and
 `.pdf-search-toggle-btn` its optional trigger. Inside the panel, `.pdf-search-input` is
 required for interactive searching; `.pdf-search-previous-btn`, `.pdf-search-next-btn`,
-`.pdf-search-count`, and `.pdf-search-close-btn` are optional enhancements. The equivalent
+`.pdf-search-count`, and `.pdf-search-close-btn` are optional. Previous and Next track whether
+results are available even if no counter is bound. The equivalent
 direct bindings are `uiBindings.search.panel`, `toggle`, `input`, `previous`, `next`,
 `count`, and `close`. Selector fallback for descendants is scoped to the discovered or
 bound panel. The viewer does not generate missing search descendants. Opening the panel
@@ -786,26 +786,12 @@ visual variables listed above.
 For print modes, output options, resource limits, and device compatibility, see
 [Printing](./USAGE.md#printing).
 
-Custom and generated native setup share `features.print.pageSources`. The opt-in `"display"`
-policy captures selected replacements at submission; it does not change original downloads or
-adapter data access. Supply constructor `printOutputProvider` for host-owned current browser
-output, using the [synchronous admission and lazy byte-source contract](./USAGE.md#host-owned-current-print-output).
-The same provider applies to generated/custom print actions, setup submission, keyboard
-printing and direct print/source APIs. Without it, active display-policy replacements make
-automatic browser-source output unsupported and preflight reports
-`sourceFallbackAvailable: false`. Custom setup must honor that flag; a configured provider can still deny admission or
-fail export, so do not treat availability as guaranteed success.
-
-Keep host state in the admitted closure, release its retained inputs idempotently, and cancel
-host work through the operation signal. Successful native printing never resolves a full PDF.
-Call `print()` or `openPrintSource({ document: "current" })` directly from user activation
-so browser routes can reserve a tab synchronously, before asynchronous export. A later setup
-Source click creates a fresh admission; it does not resume an old failed job. Package-managed
-setup cancels a pending source action when the dialog closes or a later action supersedes it.
-Fully host-owned controls should pass `print.signal` for their corresponding UI lifetime. Explicit
-`"original"`/`"with-form-values"` source actions bypass the provider and should be labeled
-accordingly. Original download and **Save filled PDF** remain unchanged; any separate
-application export/download control and PDF composition remain host-owned.
+Generated and custom setup follow the same [replacement printing](./USAGE.md#printing-display-replacements)
+and [host-owned current output](./USAGE.md#host-owned-current-print-output) contracts. A host-owned
+dialog should honor preflight's `sourceFallbackAvailable` when offering the source action, but
+still handle admission or export failure. Package-managed setup cancels a pending source action
+when the dialog closes or a later action supersedes it. Fully host-owned controls should pass a
+signal tied to their UI lifetime.
 
 Generated UI calls the primary action **Open system print dialog** and the conditional fallback
 **Open PDF in browser**. The latter appears only when preparation reduces quality or fails and source

@@ -24,18 +24,21 @@ the package's default theme.
 - **Your UI, your framework:** use the complete responsive UI, select generated controls,
   bind custom markup, or embed a headless document surface. No framework adapter is required.
 - **Comfortable reading across devices:** automatic single-page and book-style spreads,
-  touch and touchpad pinch zoom, one-finger touch zoom, drag-to-scroll, rotation, viewer-scoped keyboard shortcuts,
-  and document-local Back/Forward.
+  pinch zoom on touchscreens and touchpads, [one-finger touch zoom](./USAGE.md#interaction-behavior),
+  drag-to-scroll, rotation, viewer-scoped keyboard shortcuts, and document-local Back/Forward.
 - **Adaptive, high-DPI rendering:** visible pages take priority, configurable profiles bound
   viewer-managed raster memory, and automatic detail overlays improve resolution at high zoom.
   Optional [geometric font rendering](./USAGE.md#font-rendering) helps keep larger embedded
   TrueType text visually consistent across zoom levels.
 - **Find and follow content:** search with configurable case and diacritic matching, filtered
-  outlines, thumbnails, internal links, optional URL-hash navigation, and cross-page text
-  selection that survives view changes. Search and selection use [PDF text, not OCR](./USAGE.md#document-features).
-- **Application-owned extensions:** attach [interactive DOM controls to PDF coordinates](./USAGE.md#page-anchored-dom-overlays)
-  or [replace displayed pages](./USAGE.md#read-only-display-page-sources) with pages from other
-  PDFs, including text and links, without modifying the original PDF or its downloads.
+  outlines, thumbnails, internal links, and cross-page text selection that survives view changes.
+  Share links to [named PDF destinations](./USAGE.md#pdf-named-destinations-and-navigation-state)
+  or [open at a destination before the first render](./USAGE.md#initial-navigation).
+  Search and selection use [PDF text, not OCR](./USAGE.md#document-features).
+- **Application-owned extensions:** [map clicks or taps to PDF coordinates and navigate back to those points](./USAGE.md#pdf-page-points),
+  or [anchor interactive controls to the page](./USAGE.md#page-anchored-dom-overlays).
+  [Replace displayed pages](./USAGE.md#read-only-display-page-sources) with pages from other PDFs,
+  including text and links, without modifying the original PDF or its downloads.
   Replacement printing is an explicit [opt-in](./USAGE.md#printing-display-replacements).
 - **Rich PDF content:** read-only annotations and popups, attachments, document metadata,
   optional-content layers, and interactive AcroForms and pure XFA forms. Keeping edits requires
@@ -46,23 +49,18 @@ the package's default theme.
   and application-adapter routes.
 - **Built for integration:** URL and in-memory loading, password handling, reusable viewers,
   shared workers, typed state and events, themeable/localizable controls, focus management,
-  and reduced-motion support. See the [accessibility limitations](./CUSTOMIZATION.md#accessibility)
-  when evaluating PDF content for assistive technologies.
+  and reduced-motion support.
 - **SSR-friendly UI markup and DOM-based browser UI creation:** supports
   [CSP and Trusted Types-conscious deployments](./USAGE.md#strict-csp-and-browser-security-headers)
   without using HTML parsing sinks for generated browser controls.
 
-> **Pre-1.0 status:** Public APIs, options, behavior, styling hooks, and the exact
-> supported `pdfjs-dist` version set can change between minor releases. Pin exact
-> versions, review release notes and `peerDependencies` before upgrading, and treat the
-> peer dependency set, not this package version, as the PDF.js compatibility contract.
+**Document accessibility:** The viewer supports accessible controls, but it does not expose
+a tagged PDF's headings, reading order, or other document structure to assistive technologies.
+See the [accessibility details](./CUSTOMIZATION.md#accessibility).
 
-**PDF.js support policy:** The priority is supporting the latest PDF.js release after
-qualification. Older releases are retained only when the same implementation supports
-them without version-specific shims, fallback branches, or legacy adapters. While this
-package is pre-1.0, a minor release may drop older PDF.js versions. Consumers can keep
-an exact pinned viewer/PDF.js pair and upgrade both together, following release notes
-and the new viewer release's `peerDependencies`.
+> **Pre-1.0 status:** Public APIs, options, behavior, styling hooks, and the exact
+> supported `pdfjs-dist` versions can change between minor releases. Pin both packages
+> and check the new release's `peerDependencies` and [changelog](./CHANGELOG.md) before upgrading.
 
 ## Guides
 
@@ -70,8 +68,8 @@ and the new viewer release's `peerDependencies`.
   behavior, printing, security, and troubleshooting.
 - [Customization guide](./CUSTOMIZATION.md): default, custom, and headless UI modes;
   markup bindings; styling; generated UI; and localization.
-- [Architecture](./ARCHITECTURE.md): maintainer-only source, release-qualification, and
-  implementation guidance.
+- [Device compatibility](./DEVICE-COMPATIBILITY.md): browser support and device qualification.
+- [Architecture](./ARCHITECTURE.md): maintainer guide to ownership, testing, and releases.
 
 ## Default UI Preview
 
@@ -104,18 +102,14 @@ loaded from GitHub rather than bundled into the npm runtime package.
 
 ## Requirements
 
-- A modern browser with ESM, private class fields, workers, `AbortController`, and
-  standard DOM APIs. Distributed JavaScript targets ES2022.
-- Current desktop and mobile Chromium, Firefox, and Safari/WebKit are supported.
-  Automated mobile projects use desktop engine binaries with a touch-capable narrow
-  viewport; they are interaction regressions, not physical Android/iOS qualification.
-  Native selection handles and system print UI remain browser-owned.
+- A current Chromium, Firefox, or Safari/WebKit browser. The ESM build targets ES2022;
+  there is no CommonJS build. See [device compatibility](./DEVICE-COMPATIBILITY.md)
+  for what is tested on desktop engines versus physical devices.
 - The consuming application must install an exact `pdfjs-dist` version declared in this
   release's `peerDependencies` (currently `6.4.299` or `6.5.438`). The package does not bundle PDF.js,
   its worker, fonts, CMaps, ICC data, or WASM assets.
-- An ESM-capable bundler or browser setup. There is no CommonJS build.
-- A browser document when constructing a viewer. SSR tooling can import the package,
-  but viewer, worker, and browser UI creation must run client-side after the host exists.
+- A browser document when constructing a viewer. SSR tooling can import the package and
+  render default UI markup, but viewer, worker, and browser UI creation run client-side.
 
 | Import                                  | Purpose                                                                                   |
 | --------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -160,7 +154,7 @@ Then configure the worker, create a runtime, and pass it to the viewer:
 
 ```ts
 import { PdfjsViewer, PdfjsViewerRuntime } from "@unilarva/pdfjs-viewer";
-import * as pdfjs from "pdfjs-dist/build/pdf.mjs";
+import * as pdfjs from "pdfjs-dist";
 import "@unilarva/pdfjs-viewer/default-ui.css";
 
 const rootEl = document.querySelector<HTMLElement>("#pdf-viewer");
@@ -175,124 +169,44 @@ const viewer = new PdfjsViewer({ rootEl, runtime });
 const result = await viewer.load("/documents/example.pdf");
 if (!result.ok && result.reason === "error") console.error(result.error);
 
-window.addEventListener(
-  "pagehide",
-  () => {
-    viewer.destroy();
-    runtime.destroy(); // After its last attached viewer.
-  },
-  { once: true },
-);
+// Call when your application unmounts this viewer.
+function disposeViewer() {
+  viewer.destroy();
+  runtime.destroy(); // Only if this is the runtime's last attached viewer.
+}
 ```
 
-The omitted `ui` mode is the complete default UI. Keyboard shortcuts are scoped to events
-originating in the viewer; use `keyboard: false` to disable them. Import
-`default-ui.css` only for default UI. Custom and headless integrations import `core.css`
-only and provide their own shell styling.
-
-The worker is intentionally not inferred, shipped, or downloaded. Keep it from the same
-installed `pdfjs-dist` tree as the display API. The [usage guide worker recipes](./USAGE.md#worker-setup-by-bundler)
-cover Vite, Webpack, static/CDN, and host-owned workers.
+Omitting `ui` selects the complete default UI. The worker must come from the same PDF.js
+version and build tree as the display API; see [worker setup](./USAGE.md#worker-setup-by-bundler)
+for Vite, Webpack, static/CDN, and host-owned worker options.
 
 ## Next Integration Steps
 
 ### Handle Readiness And Failure
 
-Construct the viewer before starting a load so application state can subscribe to its root. Events
-are dispatched directly from `rootEl`; they do not bubble, cross shadow boundaries, or cancel.
-`pdf:ready` and a successful `load()` result both mean that the initial visible pages rendered.
-
-```ts
-rootEl.addEventListener("pdf:ready", () => {
-  statusEl.textContent = "Ready";
-});
-
-rootEl.addEventListener("pdf:error", event => {
-  const { error } = (event as CustomEvent<{ error: unknown }>).detail;
-  console.error("PDF load failed", error);
-  statusEl.textContent = "The PDF could not be opened.";
-});
-
-rootEl.addEventListener("pdf:statechange", event => {
-  const state = (event as CustomEvent).detail;
-  pageEl.textContent = `${state.currentPage} / ${state.pageCount}`;
-});
-```
-
-`load()` returns an expected cancellation result when replaced, closed, destroyed, or cancelled by
-a password prompt. A load failure returns an error result and emits `pdf:error`. Invalid input and
-calls after `destroy()` throw or reject. See [lifecycle and readiness](./USAGE.md#lifecycle-and-readiness),
-[error handling](./USAGE.md#error-handling), and [events](./USAGE.md#events) for the full contract.
+Listen on `rootEl` before calling `load()`; [viewer events](./USAGE.md#events) do not bubble.
+`pdf:ready` and a successful `load()` both mean the initial visible pages rendered, not that
+search and other on-demand features are prepared. See [error handling](./USAGE.md#error-handling)
+to distinguish failures, expected cancellations, and invalid calls.
 
 ### Choose A UI Mode
 
-The default UI is a responsive complete viewer. It is the shortest route to production and can be
-re-themed, localized, and composed with selected generated controls.
-
-```ts
-const viewer = new PdfjsViewer({
-  rootEl,
-  runtime,
-  ui: {
-    mode: "default",
-    controls: { print: false },
-  },
-});
-```
-
-Use `ui: "custom"` to bind the document surface and only application-owned controls. Use
-`ui: "headless"` for a package-created surface driven completely through methods and events. Both
-require `core.css`, not `default-ui.css`. The [customization guide](./CUSTOMIZATION.md) documents
-their CSS, DOM ownership, accessibility, and localization contracts.
+Use the [default UI](./CUSTOMIZATION.md#ui-modes) for generated controls you can theme, localize,
+or selectively omit. Use `ui: "custom"` to bind your own markup, or `ui: "headless"` for a
+package-created surface driven by methods and events. Both use `core.css` instead of `default-ui.css`.
 
 ### Configure Features Deliberately
 
-Capabilities default to enabled, including search, text selection, outline, thumbnails, attachments,
-annotation links/markup, forms, layers, and native-print routing. Disable capabilities that the host
-does not expose, or configure them through their typed nested options:
-
-```ts
-const viewer = new PdfjsViewer({
-  rootEl,
-  runtime,
-  pageLayout: "auto",
-  fitMode: "auto",
-  renderingProfile: "auto",
-  features: {
-    outline: { filter: true },
-    thumbnails: true,
-    forms: { interactive: true, xfa: true },
-  },
-  behavior: {
-    zoomGestures: true,
-    textSelectionPersistence: "sticky",
-  },
-});
-```
-
-PDF JavaScript is unsupported and never executed. Print, SaveAs, submission/network, rich-media, and scripting
-annotation actions are filtered. Read-only markup, internal/external links, supported forms, and
-optional-content layers remain independently configurable. See [common options](./USAGE.md#common-options)
-for feature behavior and [security guidance](./USAGE.md#security-and-deployment-notes)
-for deployment boundaries.
+Use [options](./USAGE.md#common-options) to configure features, layout, rendering, and behavior.
+Keyboard shortcuts are viewer-scoped by default; set `keyboard: false` to turn them off.
+When embedding untrusted PDFs, review the [security and deployment notes](./USAGE.md#security-and-deployment-notes).
 
 ### Reuse And Clean Up
 
-`close()` releases the current document while retaining the viewer and its controls for another
-`load()`. `destroy()` is terminal and idempotent; generated UI is removed, while caller-owned roots
-and custom markup are preserved. A viewer also destroys itself when its root disconnects.
-
-```ts
-await viewer.load("/documents/second.pdf");
-await viewer.close();
-await viewer.load(pdfBytes);
-viewer.destroy();
-runtime.destroy(); // Only after every attached viewer is destroyed.
-```
-
-One runtime normally serves every visible viewer in an application. The detailed guide covers shared
-workers, multi-viewer activation, global keyboard scope, hash-backed navigation, downloads, document
-queries, diagnostics, and controlled printing.
+Call `close()` to release the current document and keep the viewer for another `load()`.
+Call `destroy()` to end the viewer's lifetime; it preserves caller-owned markup. Multiple
+viewers can share a runtime; destroy it only after the last viewer. See the
+[lifecycle guide](./USAGE.md#lifecycle-and-readiness) for teardown details.
 
 ## Project History
 

@@ -6,6 +6,10 @@ are documented in [CUSTOMIZATION.md](./CUSTOMIZATION.md). Source-checkout build,
 and demo commands belong to the
 [maintainer guide](./ARCHITECTURE.md#development-and-contributing).
 
+This guide describes the current checkout. For an installed release, use the docs shipped with it.
+
+[Open a PDF](#quick-start) | [Deep-link to a section](#initial-navigation) | [Save a filled form](#saving-filled-forms) | [Troubleshoot a worker](#troubleshooting)
+
 ## Contents
 
 - [Requirements and package format](#requirements-and-package-format)
@@ -28,7 +32,9 @@ and demo commands belong to the
   - [Interaction behavior](#interaction-behavior)
   - [Document features](#document-features)
 - [PDF.js document loading](#pdfjs-document-loading)
+- [Lifecycle and readiness](#lifecycle-and-readiness)
 - [Error handling](#error-handling)
+- [Cleanup](#cleanup)
 - [PDF named destinations and navigation state](#pdf-named-destinations-and-navigation-state)
   - [Initial navigation](#initial-navigation)
   - [Updates while scrolling and navigating](#updates-while-scrolling-and-navigating)
@@ -42,7 +48,9 @@ and demo commands belong to the
 - [Document queries](#document-queries)
   - [Document information](#document-information)
   - [Search and outline results](#search-and-outline-results)
+  - [Document data and downloads](#document-data-and-downloads)
 - [Layers and forms](#layers-and-forms)
+  - [Saving filled forms](#saving-filled-forms)
   - [Precise Layer Page Dependencies](#precise-layer-page-dependencies)
 - [Advanced features](#advanced-features)
   - [Read-Only Display Page Sources](#read-only-display-page-sources)
@@ -55,9 +63,8 @@ and demo commands belong to the
   - [Fallback and adapters](#fallback-and-adapters)
   - [Print events](#print-events)
   - [Availability and device compatibility](#availability-and-device-compatibility)
-- [Lifecycle and readiness](#lifecycle-and-readiness)
 - [Events](#events)
-- [Cleanup](#cleanup)
+  - [Viewer state](#viewer-state)
 - [Diagnostics](#diagnostics)
 - [Troubleshooting](#troubleshooting)
 - [Security and deployment notes](#security-and-deployment-notes)
@@ -174,7 +181,7 @@ the asset.
 See [Worker setup by bundler](#worker-setup-by-bundler) for ready-to-use recipes.
 Deployments with a strict Content Security Policy should also review
 [Strict CSP and browser security headers](#strict-csp-and-browser-security-headers), especially
-the `worker-src`, `connect-src`, `style-src-attr`, and Trusted Types requirements.
+the worker, stylesheet, asset, and Trusted Types requirements.
 
 ### 4. Create the viewer
 
@@ -182,7 +189,7 @@ Import the default stylesheet when using the omitted/default UI mode:
 
 ```ts
 import { PdfjsViewerRuntime, PdfjsViewer } from "@unilarva/pdfjs-viewer";
-import * as pdfjs from "pdfjs-dist/build/pdf.mjs";
+import * as pdfjs from "pdfjs-dist";
 import "@unilarva/pdfjs-viewer/default-ui.css";
 
 const rootEl = document.querySelector<HTMLElement>("#pdf-viewer");
@@ -202,14 +209,11 @@ if (!loadResult.ok && loadResult.reason === "error") {
   console.error(loadResult.error);
 }
 
-window.addEventListener(
-  "pagehide",
-  () => {
-    viewer.destroy();
-    runtime.destroy(); // When this is the application's last viewer.
-  },
-  { once: true },
-);
+// Call when this integration unmounts, not when the page is merely hidden.
+function disposeViewer() {
+  viewer.destroy();
+  runtime.destroy(); // Only if this is the runtime's last attached viewer.
+}
 ```
 
 `default-ui.css` is the generated aggregate of functional `core.css` and the default UI theme.
@@ -220,41 +224,15 @@ The omitted UI mode creates the complete default UI.
 Keyboard shortcuts are viewer-scoped by default: they run only when a keyboard event
 originates inside the viewer. Pass `keyboard: false` to disable them.
 
-Construction is synchronous and document-free, so applications can attach listeners before
-starting work. `load()` accepts a URL string, `Uint8Array`, `ArrayBuffer`, or a discriminated
-descriptor:
+Construction is synchronous and document-free. Register [event listeners](#events) on `rootEl`
+before calling `load()`. See [PDF.js document loading](#pdfjs-document-loading) for URL and byte
+sources, and [Lifecycle and readiness](#lifecycle-and-readiness) for when the viewer is usable.
 
-```ts
-{ type: "url", url: "/documents/example.pdf", filename: "example.pdf" }
-{ type: "data", data: pdfBytes, filename: "example.pdf" }
-```
+## Worker setup by bundler
 
-`filename` is exposed as `state.sourceFilename`, used by built-in downloads, and passed to
-`printAdapter`. Byte-backed sources are not copied or retained by the viewer for download or
-printing at load time; their complete bytes are requested from PDF.js only on demand.
-The default print mode uses controlled package-rendered output on recognized engines and supports
-both single-page and two-page sheets. It rotates logical landscape sheets for portrait-only native
-transport, sends landscape directly where qualified, and otherwise provides browser-source
-fallback. See [Printing](#printing). Every viewer begins in the document-free `closed` state:
-
-```ts
-const viewer = new PdfjsViewer({
-  rootEl,
-  runtime,
-  defaultDocumentOptions: { standardFontDataUrl: "/pdfjs/standard_fonts/" },
-});
-rootEl.addEventListener("pdf:ready", onReady);
-const result = await viewer.load("/documents/example.pdf", { initialPage: 2 });
-```
-
-Constructor `defaultDocumentOptions` are copied as defaults for every load. Per-load
-`documentOptions` shallowly override them; a supplied `httpHeaders` object replaces default
-headers completely. `initialPage` and `initialPdfNamedDestination` belong to that load only.
-See [initial navigation](#initial-navigation) for precedence and fallbacks.
-
-The runtime uses the explicitly supplied `pdfjs-dist` display API. The viewer targets current
-evergreen Chromium, Firefox, and Safari/WebKit releases and continuously tests all three engines.
-Applications may inject PDF.js's legacy display build when their own PDF.js deployment requires it:
+These recipes supply `workerSrc` or `workerPort` to the [quick-start runtime](#4-create-the-viewer).
+Use the typed `pdfjs-dist` package root for the standard display API. If your deployment needs
+PDF.js's legacy build, switch both the import and the worker:
 
 ```ts
 import * as legacyPdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -267,29 +245,10 @@ const runtime = new PdfjsViewerRuntime({
 ```
 
 The legacy tree is the same PDF.js release and feature set with a different PDF.js compilation
-target. It does not broaden this viewer package's browser-support baseline. Its tradeoffs are
-larger files and additional parsing and initialization work. Always pair it with
+target. Its larger files and additional parsing and initialization do not broaden this viewer's
+browser-support baseline. Always pair it with
 `pdfjs-dist/legacy/build/pdf.worker.min.mjs`; never mix standard and legacy API/worker
 trees. The package demo exercises the standard build.
-
-Destroy each viewer when its host is no longer needed. If the application owns an
-explicit runtime, destroy it after its last attached viewer; `runtime.destroy()` rejects
-while any viewer remains attached. Framework integrations normally perform this in their
-unmount or teardown hook.
-
-The repository's `examples/default.ts` is the compact source version of this setup. It
-shows the minimum runtime, viewer, event, and cleanup integration without the additional
-interface used by the interactive development demo.
-
-## Worker setup by bundler
-
-The recipes below assume these application imports and the same `rootEl`, `pdfUrl`,
-and cleanup lifecycle shown in [Quick start](#quick-start):
-
-```ts
-import * as pdfjs from "pdfjs-dist/build/pdf.mjs";
-import { PdfjsViewer, PdfjsViewerRuntime } from "@unilarva/pdfjs-viewer";
-```
 
 ### Vite
 
@@ -297,11 +256,9 @@ Vite can emit the installed worker as an asset and return its public URL:
 
 ```ts
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-
-const runtime = new PdfjsViewerRuntime({ pdfjs, workerSrc: pdfWorkerUrl });
-const viewer = new PdfjsViewer({ rootEl, runtime });
-await viewer.load(pdfUrl);
 ```
+
+Pass `pdfWorkerUrl` as `workerSrc`.
 
 If TypeScript does not recognize `?url`, include Vite's client types or add:
 
@@ -318,10 +275,6 @@ Webpack can emit a URL dependency when its asset handling is enabled:
 
 ```ts
 const pdfWorkerUrl = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-
-const runtime = new PdfjsViewerRuntime({ pdfjs, workerSrc: pdfWorkerUrl });
-const viewer = new PdfjsViewer({ rootEl, runtime });
-await viewer.load(pdfUrl);
 ```
 
 Depending on the Webpack configuration, importing the worker as an `asset/resource`
@@ -343,31 +296,14 @@ await copyFile(
 );
 ```
 
-Then configure its public URL:
-
-```ts
-const runtime = new PdfjsViewerRuntime({
-  pdfjs,
-  workerSrc: "/assets/pdf.worker.min.mjs",
-});
-const viewer = new PdfjsViewer({ rootEl, runtime });
-await viewer.load(pdfUrl);
-```
+Set `workerSrc: "/assets/pdf.worker.min.mjs"` if the server exposes `dist` at its root.
 
 ### Static server or CDN
 
 Deploy `node_modules/pdfjs-dist/build/pdf.worker.min.mjs` with your static assets and
 pass its deployed URL. If it is cross-origin, configure CORS and an appropriate
-JavaScript MIME type. Pin CDN URLs to the exact installed `pdfjs-dist` version.
-
-```ts
-const runtime = new PdfjsViewerRuntime({
-  pdfjs,
-  workerSrc: "https://static.example.com/pdfjs/6.5.438/pdf.worker.min.mjs",
-});
-const viewer = new PdfjsViewer({ rootEl, runtime });
-await viewer.load(pdfUrl);
-```
+JavaScript MIME type. Pin `workerSrc` to the exact installed version, for example
+`"https://static.example.com/pdfjs/6.5.438/pdf.worker.min.mjs"`.
 
 ### Existing Worker instance
 
@@ -376,9 +312,10 @@ Advanced integrations can create and own the worker themselves:
 ```ts
 const workerPort = new Worker("/assets/pdf.worker.min.mjs", { type: "module" });
 const runtime = new PdfjsViewerRuntime({ pdfjs, workerPort });
-const viewer = new PdfjsViewer({ rootEl, runtime });
-await viewer.load(pdfUrl);
 ```
+
+A host-provided `workerPort` stays host-owned. A `workerFactory` customizes creation from
+`workerSrc`; it does not replace the required source or port.
 
 ### Configure once at application startup
 
@@ -388,7 +325,7 @@ configuration even when several viewers are alive or visible simultaneously:
 
 ```ts
 import { PdfjsViewerRuntime, PdfjsViewer } from "@unilarva/pdfjs-viewer";
-import * as pdfjs from "pdfjs-dist/build/pdf.mjs";
+import * as pdfjs from "pdfjs-dist";
 
 const runtime = new PdfjsViewerRuntime({
   pdfjs,
@@ -402,8 +339,7 @@ await Promise.all([primaryViewer.load(primaryPdf), secondaryViewer.load(secondar
 ```
 
 The runtime owns global keyboard routing and workers it creates. Destroy every viewer before
-calling `runtime.destroy()`. A host-provided `workerPort` remains host-owned and is never
-terminated by the runtime. `startWorker()` optionally warms the worker.
+calling `runtime.destroy()`. `startWorker()` optionally warms the worker.
 
 Create separate runtimes only when independently owned application modules, micro-frontends,
 or tests require separate runtime lifecycles or diagnostics. A runtime per viewer does not
@@ -672,7 +608,7 @@ new PdfjsViewer({
 });
 ```
 
-On touchscreens, tap twice in the same area, briefly hold the second tap, then drag
+For one-finger zoom, tap twice on a touchscreen in the same area, briefly hold the second tap, then drag
 up to zoom out or down to zoom in. The zoom anchors at the second tap and commits on release.
 The shortcut leaves ordinary scrolling and pinch zoom available and does not start on links,
 form controls, or in text-selection or presentation mode. Set `behavior.oneFingerZoom: false` to
@@ -755,7 +691,8 @@ searchable text layer instead of the original scan.
 
 Search indexing and outline loading are demand-driven by default. Opening the generated or
 custom search panel starts the text index, and entering a query also starts it as a fallback.
-Opening the outline starts outline loading and destination resolution. Set that feature's
+Opening the outline starts outline loading and destination resolution, separate from the index
+for persisted named destinations. Set the relevant feature's
 `prepareOnLoad` option to `true` to start the work asynchronously after document setup;
 preparation does not delay `pdf:ready`. Concurrent demands share one per-document
 preparation, and completed work is reused until the document is replaced or closed.
@@ -769,17 +706,26 @@ API still returns all matches and does not change the live query.
 
 ## PDF.js document loading
 
-URL loading is delegated to PDF.js so streaming, byte-range requests, credentials, and
-its native cancellation behavior remain available. Pass safe document initialization
-settings through constructor `defaultDocumentOptions` or one load's nested `documentOptions`:
+`load()` accepts a URL string, `Uint8Array`, `ArrayBuffer`, or a descriptor:
+
+```ts
+await viewer.load({ type: "url", url: "/documents/example.pdf", filename: "example.pdf" });
+// Or load bytes instead:
+await viewer.load({ type: "data", data: pdfBytes, filename: "example.pdf" });
+```
+
+The optional `filename` becomes `state.sourceFilename` and is used by downloads and print adapters.
+The viewer requests complete bytes for byte-backed downloads or printing only when needed. PDF.js
+may transfer a supplied typed array to its worker during loading; pass a copy if you need to keep it.
+
+URL loads use PDF.js streaming, range requests, and cancellation. Put shared asset settings in
+`defaultDocumentOptions` and credentials on the individual trusted load:
 
 ```ts
 const viewer = new PdfjsViewer({
   rootEl,
   runtime,
   defaultDocumentOptions: {
-    httpHeaders: { Authorization: `Bearer ${accessToken}` },
-    withCredentials: true,
     rangeChunkSize: 128 * 1024,
     cMapUrl: "/pdfjs/cmaps/",
     cMapPacked: true,
@@ -787,8 +733,16 @@ const viewer = new PdfjsViewer({
     wasmUrl: "/pdfjs/wasm/",
   },
 });
-await viewer.load("https://documents.example.test/report.pdf");
+await viewer.load("https://documents.example.test/report.pdf", {
+  documentOptions: { httpHeaders: { Authorization: `Bearer ${accessToken}` } },
+});
 ```
+
+Per-load `documentOptions` shallowly override the defaults. An omitted setting inherits the
+default even if the new URL has a different origin. A supplied `httpHeaders` object replaces
+the entire default header object. If a viewer already has shared credential defaults, use
+`documentOptions: { httpHeaders: {}, withCredentials: false }` on a load that must not inherit
+them. Set `withCredentials: true` only for trusted URLs that require cross-origin credentials.
 
 The supported settings are `httpHeaders`, `withCredentials`, `password`,
 `passwordProvider`, `rangeChunkSize`, `disableRange`, `disableStream`,
@@ -818,26 +772,43 @@ defaultDocumentOptions: {
 },
 ```
 
-The `load()` source, worker ownership, loading-task cancellation,
-and internal DOM factories remain viewer-owned and cannot be overridden through `documentOptions`.
-For byte-backed loads, PDF.js may transfer ownership of the supplied typed array to its
-worker; copy it first when the application must retain usable bytes.
+The `load()` source, worker ownership, loading-task cancellation, and internal DOM factories
+cannot be overridden through `documentOptions`. For per-load destination and page options, see
+[Initial navigation](#initial-navigation).
+
+## Lifecycle and readiness
+
+| Operation                  | Lifecycle contract                                                                                          |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `new PdfjsViewer(options)` | Synchronously validates and creates a document-free `closed` viewer.                                        |
+| `load(source, options?)`   | Replaces the document. An active load is cancelled with cause `superseded`.                                 |
+| `close()`                  | Cancels an active load with cause `closed`, detaches the document, and retains the viewer for reuse.        |
+| `destroy()`                | Synchronously ends the viewer's lifetime, cancels an active load with cause `destroyed`, and is idempotent. |
+
+The viewer remains `loading` until every page visible in the first valid render plan commits.
+Buffered pages, later viewport changes, and feature preparation do not delay this milestone.
+The viewer publishes `state.status: "ready"`, dispatches `pdf:ready`, flushes buffered preparation
+events, and then settles `load()` with `{ ok: true }`. A terminal failure detaches the failed
+document before publishing `"error"`, dispatching `pdf:error`, and settling the error result.
+Expected cancellation emits neither event and may settle before PDF.js cleanup finishes.
+
+As a rule, check each method's lifecycle contract rather than assuming every method throws or
+returns a failure result. For example, `nextRow()` requires a ready document and throws without one;
+`getAttachments()` reports ordinary unavailability in its result. `state` and `viewerId` remain
+readable after destruction.
 
 ## Error handling
 
 Handle API misuse separately from document-load failures:
 
-- Invalid arguments, incompatible runtime configuration, and calls made after
-  `destroy()` throw or reject. Wrap host-initiated operations such as `load()` in
-  `try` / `catch` when accepting dynamic input.
-- Network, parsing, setup, and initial PDF.js rendering failures detach the failed document,
-  change `viewer.state.status` to `"error"`, dispatch `pdf:error` on `rootEl`, and return
-  `{ ok: false, reason: "error", error }`. These failures do not rely
-  on a stable `Error.message` string, so present a generic user-facing message and
-  keep the original error only for diagnostics.
+- Invalid arguments and incompatible runtime configuration can throw or reject. Calls to `load()`
+  after `destroy()` reject; other methods have their own lifecycle contracts. Wrap host-initiated
+  `load()` calls in `try` / `catch` when accepting dynamic input.
+- Network, parsing, setup, and initial render failures return `{ ok: false, reason: "error", error }`
+  and emit `pdf:error`. Use a generic user-facing message rather than matching `Error.message`;
+  keep the original error for diagnostics.
 - Supersession, `close()`, `destroy()`, and password-dialog cancellation return
-  `{ ok: false, reason: "cancelled", cause }` without dispatching `pdf:error`. `load()` returns
-  `{ ok: true }` only after the same initial-render milestone announced by `pdf:ready`.
+  `{ ok: false, reason: "cancelled", cause }` without dispatching `pdf:error`.
 
 ```ts
 const showPdfError = (message: string) => {
@@ -863,10 +834,19 @@ async function openPdf(pdf: PdfjsViewerSource): Promise<void> {
 }
 ```
 
-Use [`examples/demo.ts`](https://github.com/unilarva/pdfjs-viewer/blob/main/examples/demo.ts) for a runnable URL-loading example with
-status updates, `pdf:error` handling, and cleanup. Password-protected documents can
-use `defaultDocumentOptions.passwordProvider` or per-load
-`documentOptions.passwordProvider`; see [PDF.js document loading](#pdfjs-document-loading).
+See the [local demo](./ARCHITECTURE.md#development-and-contributing) for a runnable source-checkout
+example, or [PDF.js document loading](#pdfjs-document-loading) for password handling.
+
+## Cleanup
+
+Use the application's unmount or teardown hook for final cleanup, not an unconditional `pagehide`
+listener: browsers may restore a page from the back/forward cache. `destroy()` removes generated UI,
+keeps caller-owned markup, and also runs automatically if the viewer root is disconnected. Destroy
+each viewer before calling `runtime.destroy()`, which throws while a viewer is attached.
+
+Use `await viewer.close()` instead if the same viewer and controls should accept another `load()`.
+Close and replacement prevent obsolete work from publishing into the next document without waiting
+for reads that PDF.js cannot cancel.
 
 ## PDF named destinations and navigation state
 
@@ -922,7 +902,8 @@ the hash as query-string-style parameters rather than manually concatenating it.
 
 ### Initial navigation
 
-Use the full PDF name to open a deep link without a separate navigation command after loading:
+Pass the full PDF destination name as `initialPdfNamedDestination` to open a deep link without a
+separate navigation command. `initialPage` is a per-load, 1-based fallback:
 
 ```ts
 await viewer.load(pdfUrl, {
@@ -951,23 +932,21 @@ match the configured prefix; in either case automatic synchronization has nothin
 
 ### Updates while scrolling and navigating
 
-While the user scrolls, the viewer selects the indexed navigation destination nearest the
-active viewport position and schedules a navigation-state update. Updates are debounced by
-60 ms. The hash adapter uses `history.replaceState()`, so ordinary scrolling does not create
-browser history entries, and retains unrelated hash parameters.
+While the user scrolls, the viewer selects the latest indexed navigation destination at or before
+the [reading position](#viewer-state), or clears the ID if there is no predecessor. A chapter can stay
+selected across many pages. Updates are debounced by 60 ms. The hash adapter uses
+`history.replaceState()`, preserving unrelated hash parameters without adding browser history entries.
 
 Explicit navigation from an outline item, an internal PDF link, or
-`navigateToPdfNamedDestination()` creates a sticky navigation destination. Its ID stays persisted while
-the chosen location remains visible instead of immediately changing to a nearby
-anchor. Outside sticky navigation, an ID more than two pages behind the current page is
-removed from navigation state rather than left as a stale value.
+`navigateToPdfNamedDestination()` creates a sticky destination. Its ID remains selected until the
+chosen position has entered and then left the viewport.
 
 The related public methods are:
 
 - `navigateToPdfNamedDestination(pdfNamedDestination, options?)` is the preferred async API. It accepts
   `spotWithinPage`, `smooth`, and an `AbortSignal`, and returns a structured result.
-  Success includes `pdfNamedDestination`, the destination page, and whether spot positioning was used; failure
-  reports `invalid-name`, `not-ready`, `not-found`, `cancelled`, `destroyed`, or `error`.
+  Success includes `pdfNamedDestination`, the destination page, and whether spot positioning was used.
+  After admission, lookup failures or supersession return a structured result.
 - `navigateFromNavigationState(smooth?)` re-reads the adapter, reconstructs the complete
   PDF named destination, and triggers page-only navigation. It returns whether navigation
   was triggered, not whether asynchronous PDF destination resolution ultimately
@@ -992,9 +971,8 @@ Starting another structured navigation supersedes an unresolved one. Closing,
 replacing, or destroying the document also prevents stale requests from scrolling a
 replacement document.
 
-Named-destination navigation requires `viewer.state.status === "ready"` and otherwise
-returns a structured `not-ready` result. It does not operate on a document that is still
-loading, failed, closed, or being replaced.
+Both methods require a ready document at invocation. Without one,
+`navigateToPdfNamedDestination()` rejects and `navigateFromNavigationState()` throws.
 
 ### Multiple viewers and navigation-state ownership
 
@@ -1052,7 +1030,8 @@ Useful methods include the following nonexhaustive selection:
   `"balanced"`, or `"aggressive"`;
 - `setTextSelectionMode(active)` enables or disables native PDF text selection;
 - `setScreenWakeLock(policy): void` validates and updates the selected Screen Wake Lock policy;
-- `setUiText(options)` replaces package-owned dynamic labels and formatters at runtime;
+- `setUiText(options)` updates package-owned text at runtime; see
+  [Customize and localize the UI](./CUSTOMIZATION.md#customize-and-localize-the-ui);
 - `load(source, { initialPage, initialPdfNamedDestination, documentOptions }?)` loads the first document or replaces the
   current one using a URL, `Uint8Array`, `ArrayBuffer`, or typed source descriptor and returns a
   discriminated completion result; per-load document options shallowly override constructor
@@ -1086,10 +1065,9 @@ The package root also exports the relevant TypeScript contracts, including
 `PdfjsViewerRenderingProfileSelection`, `PdfjsViewerRenderingProfileSettings`,
 `PdfjsViewerDocumentVariant`, `PdfjsViewerDocumentDataResult`, `PdfjsViewerDownloadResult`,
 `PdfjsViewerState`, event types, navigation results, runtime options, UI bindings, and document-loading
-options. `renderPdfjsViewerUi()` and `PDFJS_VIEWER_UI_HOOKS` are
-available for custom integration as described in
-[Customize and localize the UI](./CUSTOMIZATION.md#customize-and-localize-the-ui). Package implementation files
-are not public entry points. See the installed package-root declaration (`dist/index.d.ts`)
+options. See the customization guide for [UI hooks and bindings](./CUSTOMIZATION.md#minimal-custom-ui)
+and the [markup factories](./CUSTOMIZATION.md#pre-render-and-bind-ui-markup). Package implementation
+files are not public entry points. See the installed package-root declaration (`dist/index.d.ts`)
 for the complete API and the [package boundary](./ARCHITECTURE.md#module-status-and-audience)
 for what is supported.
 
@@ -1230,11 +1208,9 @@ create entries. Ordinary scrolling, next/previous-row reading, zoom/layout chang
 and host-owned navigation-state restoration do not. History is bounded to 100 locations and resets
 when the document is replaced, closed, or destroyed.
 
-Internal PDF links, committed page-number input, and thumbnail selection use bounded smooth
-scrolling. Press Enter to submit a page number after any text composition has ended. Leaving the
-field without submitting discards the draft and restores the viewer's page display. Initial document
-positioning remains immediate, and all requested smooth movement becomes immediate when the
-configured reduced-motion policy applies.
+Internal PDF links, jumps from the [page-number input](./CUSTOMIZATION.md#page-number-input), and
+thumbnail selection use bounded smooth scrolling. Initial document positioning is immediate, as
+is requested smooth movement when the configured reduced-motion policy applies.
 
 This feature never calls browser history or changes a URL. `PdfjsViewerNavigationStateAdapter` and
 the hash adapter remain the separate shareable-destination mechanism and continue using replace
@@ -1291,15 +1267,14 @@ if (attachments.ok) {
 }
 ```
 
-Document queries require a ready document and return expected failures with `ok: false` and
-`reason: "not-ready"`, `"cancelled"`, `"destroyed"`, or `"error"`. Search, outline, attachments, and
-current-form-value byte access can additionally return `"disabled"` when their feature is disabled. `downloadAttachment()` also
-returns `"not-found"` for an unknown document-scoped ID and `"unavailable"` when PDF.js cannot
-provide bytes. Attachment support currently covers catalog-level embedded files; page-local
-File Attachment annotations and full PDF Portfolio collection semantics are outside this scope.
-Error failures also expose `error`. `search()` rejects an empty or non-string query with
-`TypeError`; explicit API searches allow one-character queries. Returned arrays and objects
-are detached snapshots, so caller mutation does not affect later queries or viewer UI.
+Document queries return detached snapshots: mutating one cannot affect later queries or viewer UI.
+Handle each method's result union for expected failures. For example, `getAttachments()` reports
+`"disabled"`, `"not-ready"`, or `"destroyed"` when appropriate, while `downloadAttachment()` rejects
+after destruction. An admitted attachment download can return `"not-found"` for an unknown ID or
+`"unavailable"` when PDF.js cannot provide bytes. This API covers catalog-level embedded files,
+not page-local File Attachment annotations or full PDF Portfolio collection semantics.
+Error results expose `error`. `search()` rejects empty or non-string queries with `TypeError`;
+explicit API searches accept one-character queries.
 
 ### Document information
 
@@ -1368,6 +1343,25 @@ destination elsewhere in the document, or one farther away on the same page, is 
 Generated outline navigation uses this same inferred ID, so API results and URL/hash state do
 not disagree about a selected outline spot.
 
+### Document data and downloads
+
+`getDocumentData({ document })` returns detached bytes for `"original"` (the default) or
+`"with-form-values"` without requesting a download. Concurrent original reads share one PDF.js
+`getData()` operation; each successful caller gets its own array.
+
+`download({ document, filename })` and the `.pdf-download-btn` binding support URL and in-memory
+sources. An original URL can be downloaded directly without reading its PDF bytes. In-memory and
+filled-document downloads temporarily materialize the complete PDF and a Blob, so a direct URL
+is more memory-efficient for large files. Original downloads default to the source descriptor's
+filename, the URL basename, or `document.pdf`; filled downloads use a `-filled.pdf` suffix.
+Concurrent byte-backed downloads with the same variant and filename share one extraction and start
+one download. `canDownload` becomes true once an in-memory PDF proxy is available.
+
+`{ ok: true }` means activation was requested, not that a file was saved. Cross-origin servers may
+cause browsers to ignore the `download` attribute; the viewer uses a `noopener` new-tab fallback
+instead of navigating the host application. See [Saving filled forms](#saving-filled-forms) for
+the form export and reset behavior.
+
 ## Layers and forms
 
 ```ts
@@ -1405,9 +1399,12 @@ async function saveAndOpen(nextPdf: PdfjsViewerSource) {
 }
 ```
 
-To reopen the saved values, load the stored PDF instead of the original. See the document data
-and downloads notes under [Behavior and features](#behavior-and-features) for export and reset
-semantics.
+To reopen saved values, load the stored PDF instead of the original. **Save filled PDF** is only
+present for supported forms and is enabled when a value differs from its loaded value. It calls
+`download({ document: "with-form-values" })`; neither download activation nor byte access clears
+dirty state. Reset restores the loaded values (including a previously saved `/V`), not the
+AcroForm `/DV` defaults. Export covers values PDF.js can serialize, not unsupported XFA behavior,
+scripts, signatures, or submission side effects.
 
 ### Precise Layer Page Dependencies
 
@@ -1626,7 +1623,11 @@ if (documentId !== null) {
     },
     documentId,
   );
-  // Keep result.dispose() to remove it early; document teardown also removes it.
+  if (result.ok) {
+    // Keep result.dispose to remove it early; document teardown also removes it.
+  } else {
+    console.warn("Could not register the overlay", result.reason);
+  }
 }
 ```
 
@@ -1711,16 +1712,6 @@ scrolling was applied. A successful no-op or presentation-mode jump has `positio
 - **Rotation:** `initialRotation` and `rotateTo()` use clockwise quarter turns. `rotateBy()`
   accepts any integer multiple of 90. Rotation composes with intrinsic PDF page rotation,
   resets to `initialRotation` on replacement, and refits only while Fit is active.
-- **Rendering profiles:** `renderingProfile` controls how aggressively pages outside the visible
-  area remain rendered. `"conservative"` favors low memory use, `"aggressive"` retains more work,
-  and `"balanced"` balances them. `"auto"` selects a profile from device conditions.
-  Rendering is asynchronous, visible-first, and bounded by the active profile.
-- **Search and outline preparation:** full-document text extraction and outline destination
-  resolution start on first use by default. `features.search.prepareOnLoad` and
-  `features.outline.prepareOnLoad` start them asynchronously after document setup instead.
-  Search/outline UI and the public `search()`/`getOutline()` methods share the same
-  per-document preparation. Named-destination indexing used by shareable navigation remains
-  independent.
 - **Text selection:** selection and search highlights can span rendered pages and survive zoom,
   fit, layout, and resize changes. Drags beginning outside selectable PDF text continue to scroll
   the document. Native mobile selection handles remain browser-owned.
@@ -1737,48 +1728,24 @@ scrolling was applied. A successful no-op or presentation-mode jump has `positio
   requires an active viewer with `state.canPrint === true`; otherwise browser printing
   remains untouched. Modified Alt/Shift variants are not intercepted, and repeated presses
   do not start overlapping print actions or reset an open setup dialog.
-- **Document data and downloads:** `getDocumentData({ document })` returns detached bytes for the
-  `"original"` document (the default) or the document `"with-form-values"`. Concurrent original
-  reads share one PDF.js `getData()` operation, but every successful caller receives its own array.
-  The method has no browser activation or retained-byte side effect.
 
-  A `.pdf-download-btn` custom-UI hook and public `viewer.download({ document, filename })` support
-  URL and in-memory sources. Original URL sources use their source URL without reading PDF bytes.
-  In-memory and current-form-value requests create an `application/pdf` Blob, activate a temporary
-  download link, and revoke its object URL in the next task. The descriptor `filename` is preferred
-  for the original variant; otherwise the viewer uses the URL basename or `document.pdf`. The
-  current-form-value variant defaults to that basename with `-filled.pdf`. Concurrent byte-backed
-  calls with the same variant and filename share one extraction and start one download. `canDownload`
-  becomes true once an in-memory document proxy is available.
-
-  Browser URL-download policy still applies. In particular, browsers may ignore the
-  `download` attribute for cross-origin URLs unless the response permits or requests a
-  download. URL actions use a safe `_blank`/`noopener` fallback so that such a response opens
-  in a new tab instead of navigating the host application. An `{ ok: true }` result from
-  `download()` means activation was requested, not that the browser or server guaranteed a saved file.
-
-  The generated default UI's original-document action is labeled **Download original PDF**. When a
-  supported interactive form is available, the `.pdf-download-filled-document-btn` action is labeled
-  **Save filled PDF** and calls `download({ document: "with-form-values" })`. It remains disabled until
-  a form value differs from its loaded value and is absent for documents without supported forms.
-  Browser activation and byte access do not clear dirty state.
-  Reset restores the values observed when this viewer loaded the document, including a previously
-  saved `/V`; it does not restore AcroForm `/DV` defaults. Save/export cover values PDF.js can
-  serialize, not unsupported proprietary XFA behavior, scripts, signatures, or submission side effects.
-
-  An in-memory download necessarily materializes the complete PDF and Blob storage temporarily.
-  For very large documents, a URL-backed source is the most memory-efficient download path.
+See also [Rendering profiles](#rendering-profiles), [Document features](#document-features),
+and [Document data and downloads](#document-data-and-downloads).
 
 ## Printing
 
-Omitted `features.print` normalizes to `"native"`. The package device-compatibility baseline enables
-portrait-transport controlled printing, including spread composition, for recognized Chromium and
-Firefox compatibility engines. Desktop Chromium and Firefox additionally receive direct landscape
-transport. WebKit, Apple mobile platforms, unknown engines, unmatched host-disabled environments,
-and browsers without the required constructed-CSSOM APIs resolve unsupported and use browser-source
-printing when native mode's default `browserFallback: true` permits it. This baseline describes package
-transport support, not qualification of a particular printer, driver, system print dialog, or physical
-device/browser combination. Use `"off"` when the client must expose no printing.
+| `features.print` mode | Route                                                                                                                                                    |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"native"` (default)  | Viewer-composed sheets when supported. Otherwise uses browser-source printing if `browserFallback` is enabled (the default) and the source is available. |
+| `"browser"`           | Opens a PDF source for the browser to print, without viewer-composed sheets.                                                                             |
+| `"adapter"`           | Delegates printing to the application's `printAdapter`.                                                                                                  |
+| `"off"`               | Disables package print actions.                                                                                                                          |
+
+Controlled native printing supports portrait transport on recognized Chromium and Firefox
+compatibility engines, plus direct landscape on desktop. WebKit, Apple mobile, unknown engines, and
+environments without required constructed-CSSOM support do not qualify by default. See
+[Availability and device compatibility](#availability-and-device-compatibility) for the policy and
+its physical-device limits.
 
 The package exports `PDFJS_VIEWER_PRINT_DEFAULTS` and defaults controlled output to A4 paper,
 `fit` page scaling, automatic orientation, and a 300 DPI target. Configure viewer-local defaults for
@@ -1966,8 +1933,10 @@ features: { print: { mode: "native", browserFallback: false } }
 
 When controlled native printing is unavailable, this makes `state.canPrint` false, hides or disables
 the generated print action, makes `print()` return `unsupported`, and makes `openPrintSource()` return
-`disabled`. Controlled resource failures report `sourceFallbackAvailable: false`, so generated and
-custom setup owners do not offer the source button. `browserFallback` is rejected outside native mode.
+`disabled`. If native preflight hits a resource limit, use the returned `sourceFallbackAvailable`
+flag to decide whether to offer a separate source action. The flag reflects route policy and source
+availability; a native resource failure does not by itself disable fallback or open the source.
+`browserFallback` is rejected outside native mode.
 
 Override printing for application policy or a host-native integration. The adapter
 can use an original URL when present or request complete bytes on demand:
@@ -2090,28 +2059,6 @@ detached, and frozen; omitted `evidenceId` is allowed for broad policy, while ev
 may retain a host audit identifier. See
 [`DEVICE-COMPATIBILITY.md`](./DEVICE-COMPATIBILITY.md) for the risk model and physical procedure.
 
-## Lifecycle and readiness
-
-- **Lifecycle:** construction creates a reusable viewer in the same document-free `"closed"`
-  state produced by `close()`. Generated UI belongs to the viewer and is removed by
-  `destroy()`; caller-provided roots and custom markup are preserved. A mutation observer also
-  destroys the viewer after its root is disconnected from the document.
-- **Readiness:** `pdf:ready` means the document was loaded and every page visible in the
-  first valid render plan committed successfully. Buffered pages, later viewport changes,
-  eager feature preparation, and later lazy page renders do not delay that stable milestone
-  and may still be running. The viewer remains `loading` until that cohort commits. It sets
-  `state.status` to `ready` before dispatching `pdf:ready`, then publishes buffered eager
-  preparation events. Initial-cohort failure sets `error` before one `pdf:error` event.
-
-| Operation                                  | Lifecycle contract                                                                                              |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| `new PdfjsViewer(options)`                 | Synchronously validates and creates a document-free `closed` viewer.                                            |
-| `load(source, options?)`                   | Returns one discriminated result. A newer load cancels the previous attempt with cause `superseded`.            |
-| `close()`                                  | Cancels an active load with cause `closed`, detaches the document, and retains viewer UI/infrastructure.        |
-| `destroy()`                                | Synchronously enters the terminal state, cancels an active load with cause `destroyed`, and remains idempotent. |
-| Commands after `destroy()`                 | Throw or reject; document interaction commands also reject without a ready document.                            |
-| Result-returning queries after `destroy()` | Return their documented `{ ok: false, reason: "destroyed" }` result. `state` and `viewerId` remain readable.    |
-
 ## Events
 
 Events are dispatched directly from `rootEl`. They do not bubble, are not composed across a
@@ -2185,30 +2132,21 @@ preparation. Eager completion events are ordered after `pdf:ready`, including wh
 finishes first, so a ready-event handler can safely subscribe to them. Work cancelled by
 document replacement, `close()`, or `destroy()` does not emit a completion event.
 
-On success, the viewer publishes the ready state, synchronously dispatches `pdf:ready`, flushes
-buffered eager-preparation events, and only then settles the `load()` promise with `{ ok: true }`.
-On terminal failure, the failed document is detached first, the error state is published,
-`pdf:error` is synchronously dispatched, and the promise then settles with the error result.
-Expected cancellation dispatches neither `pdf:ready` nor `pdf:error`; its public result may settle
-before uncancellable PDF.js cleanup physically finishes.
+### Viewer state
 
-The current detached, read-only snapshot is also available as `viewer.state`. It contains
-`status` (`loading`, `ready`, `closed`, `error`, or `destroyed`), host `active` state,
-`fullscreen`, `canFullscreen`, `presentationMode`, `canPresent`, `pageCount`,
-`currentPage`, `canGoBack`, `canGoForward`, `scale`, selected `pageLayout`, `fitMode`, and `renderingProfile`, their concrete
-`effectivePageLayout`, `effectiveFitMode`, and `effectiveRenderingProfile`, the concrete
-`availableRenderingProfiles`, `fitActive`,
-`rotation`, `textSelectionMode`, `formDirty`, `sourceUrl`, `sourceFilename`, `canDownload`,
-`canPrint`, `print`, and the
-`searchPreparation`, `outlinePreparation`, and `attachmentsPreparation` feature states.
+`viewer.state` and the `pdf:statechange` event detail are detached, read-only `PdfjsViewerState`
+snapshots; the event fires only when an observable value changes. Initialize from `viewer.state`
+and replace the snapshot on each event. The exported type is the complete field reference. In
+automatic modes, `pageLayout`, `fitMode`, and `renderingProfile` describe the requested policy;
+their `effective*` counterparts describe the resolved values. See [Lifecycle and readiness](#lifecycle-and-readiness)
+for `status` and event ordering.
 
 `currentPage` is the page at the viewer's reading position, horizontally centered and slightly
 above the viewport midpoint. A small visible sliver of the preceding page therefore does not make
 that page current. In a horizontally scrollable spread, horizontal position can select either page;
 stable ties retain the previously current spread page. Thumbnail highlighting still covers the
-complete active spread. Outline highlighting and persisted named destinations select the latest
-destination at or before the same page-local reading position, so a chapter remains selected until
-the reading position reaches a later chapter destination.
+complete active spread. Outline highlighting and [persisted named destinations](#updates-while-scrolling-and-navigating)
+use the same reading position.
 
 Feature preparation is `"disabled"` when the feature is unavailable, `"idle"` before
 demand, `"loading"` while active-document work runs, and `"ready"` or `"error"` after
@@ -2216,45 +2154,11 @@ it settles. A document replacement resets enabled features to `"idle"`. The dedi
 completion events remain useful for their result counts and error objects; state provides
 the current snapshot needed by newly mounted controls.
 
-`pdf:statechange` is emitted only when at least one observable state value changes. Its
-detail is a fresh detached snapshot, so consumers can initialize from `viewer.state` and
-then replace their local snapshot from each event without reading viewer internals.
-
 `fitActive` means the automatic Fit policy remains enabled. It does not promise that the
 current scale equals every row's target. Navigating to differently sized pages or a
 container-only resize preserves scale; the Fit action becomes visible when the rendered row
 layout overflows the selected Fit constraint. Window resize refits automatically while this
 policy is active.
-
-## Cleanup
-
-```ts
-viewer.destroy();
-```
-
-To reuse the same viewer and controls, replace or close only its document:
-
-```ts
-await viewer.load("/documents/second.pdf");
-await viewer.load("/documents/private.pdf", {
-  documentOptions: {
-    httpHeaders: { Authorization: `Bearer ${accessToken}` },
-  },
-});
-await viewer.load(pdfBytes); // Uint8Array or ArrayBuffer
-await viewer.close(); // UI remains available for another load()
-```
-
-Constructor `defaultDocumentOptions` are defaults for every load; replacement-load
-`documentOptions` shallowly override them for that call. Per-load `httpHeaders` replace the
-default header object instead of merging credentials across origins.
-
-Generated markup is removed by `destroy()`. Caller-owned roots and custom markup are
-preserved. The viewer also destroys itself if its root is removed from the document.
-
-Cleanup cancels viewer-managed work and prevents obsolete loads or queries from publishing
-into a replacement document. `close()` and replacement `load()` do not wait for PDF.js reads
-that PDF.js itself cannot cancel.
 
 ## Diagnostics
 
@@ -2263,7 +2167,7 @@ errors directly to the browser console. Applications can opt into structured dia
 with a logger on a runtime and/or viewer:
 
 ```ts
-import * as pdfjs from "pdfjs-dist/build/pdf.mjs";
+import * as pdfjs from "pdfjs-dist";
 import { PdfjsViewer, PdfjsViewerRuntime, type PdfjsViewerLogger } from "@unilarva/pdfjs-viewer";
 
 const logger: PdfjsViewerLogger = entry => {
@@ -2344,8 +2248,9 @@ from surrounding code. Built-in entries deliberately report source type rather t
 - **Print is rejected or unsupported:** inspect the discriminated `print()` result. Permission
   denial, an unqualified platform, resource limits, and a still-retained native invocation each
   have explicit outcomes. `print-invoked` only means `window.print()` was called; the package cannot
-  observe whether the system print dialog printed or was cancelled. Source fallback is always an explicit
-  user action and may be blocked by popup/navigation policy.
+  observe whether the system print dialog printed or was cancelled. `print()` may select the browser
+  route immediately if native transport is unavailable. A failed native job does not retry through the
+  browser automatically; a separate source action may be blocked by popup or navigation policy.
 
 ## Security and deployment notes
 
@@ -2376,10 +2281,11 @@ document stylesheet support returns `unsupported`.
 
 Some capabilities still need to be allowed explicitly by a strict deployment policy:
 
-- **`style-src-attr`:** the viewer updates element style properties for page layout,
-  canvas dimensions, zoom transforms, and annotation placement. A policy
-  containing `style-src-attr 'none'` will prevent these capabilities from working. A
-  nonce does not authorize runtime style attributes.
+- **Stylesheets:** serve the viewer and host styles through policy-allowed stylesheets. For example,
+  move the quick-start `<style>` block to an allowed stylesheet and configure production bundling to
+  emit CSS rather than inject style elements. The viewer sizes and positions pages with CSSOM
+  property writes, not literal `style` attributes. Chromium CSP checks cover rendering under
+  `style-src 'self'` without `unsafe-inline`; verify the complete policy in your target browsers.
 - **`worker-src`:** allow the PDF.js module worker URL, or pass a host-created
   `workerPort` / CSP-compatible `workerFactory` when creating the runtime. With
   `require-trusted-types-for 'script'`, the factory must construct `Worker` with a

@@ -221,6 +221,20 @@ async function qualifyConsumer(tarball, pdfjsVersion) {
   if (installedPdfjs.version !== pdfjsVersion)
     throw new Error(`Installed pdfjs-dist ${installedPdfjs.version}, expected ${pdfjsVersion}`);
 
+  const readme = await readFile(
+    resolve(consumer, "node_modules/@unilarva/pdfjs-viewer/README.md"),
+    "utf8",
+  );
+  const quickStart = readme.split(/^## /m).find(section => /^Quick Start\r?\n/i.test(section));
+  const snippets = [
+    ...(quickStart ?? "").matchAll(/^```(?:ts|typescript)\r?\n([\s\S]*?)^```\r?$/gm),
+  ];
+  if (snippets.length !== 1 || !snippets[0][1].trim())
+    throw new Error(
+      "Packed README Quick Start must contain exactly one non-empty TypeScript block",
+    );
+  await writeFile(resolve(fixtures, "readme-quick-start.ts"), snippets[0][1]);
+
   const consumerTsconfig = resolve(fixtures, "tsconfig.dist.json");
   const nodeNextTsconfig = resolve(fixtures, "tsconfig.nodenext.json");
   execFileSync(tsc, ["-p", consumerTsconfig], { cwd: packageDir, stdio: "inherit" });
