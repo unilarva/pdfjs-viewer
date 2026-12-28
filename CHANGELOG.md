@@ -4,6 +4,8 @@ All notable published changes to `@unilarva/pdfjs-viewer` will be documented her
 
 ## Unreleased
 
+## 0.11.0
+
 - Added `initialPdfNamedDestination` to `load()` to open a PDF named destination before the first
   render.
 - Added one-finger touch zoom: double-tap, hold the second tap, and drag up to zoom out or down
