@@ -3,8 +3,8 @@
 
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SyntaxKind } from "typescript/unstable/ast";
-import { API, SymbolFlags } from "typescript/unstable/sync";
+import { SyntaxKind } from "typescript/ast";
+import { API, SymbolFlags } from "typescript/sync";
 
 import { rootApiManifest } from "./source-entries.mjs";
 
@@ -17,9 +17,10 @@ const classExports = new Set(["PdfjsViewer", "PdfjsViewerRuntime"]);
 const errors = [];
 
 const api = new API();
-const snapshot = api.updateSnapshot({ openFiles: [indexPath] });
+let snapshot;
 
 try {
+  snapshot = api.createSnapshot({ openFiles: [indexPath] });
   const project = snapshot.getDefaultProjectForFile(indexPath);
   if (!project)
     throw new Error(`TypeScript could not load ${indexPath}; run the package build first`);
@@ -97,7 +98,7 @@ try {
     }
   }
 } finally {
-  snapshot.dispose();
+  snapshot?.dispose();
   api.close();
 }
 
