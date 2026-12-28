@@ -123,11 +123,11 @@
     "esbuild": "^0.28.2",
     "mini-css-extract-plugin": "^2.10.2",
     "pdfjs-dist": "6.5.438",
-    "postcss": "8.5.31",
-    "postcss-selector-parser": "7.1.7",
-    "prettier": "^3.9.10",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.5",
-    "webpack": "^5.112.2"
+    "postcss": "8.5.35",
+    "postcss-selector-parser": "7.2.1",
+    "prettier": "^3.10.3",
+    "typescript": "7.0.2",
+    "vite": "^8.4.6",
+    "webpack": "5.113.0"
   }
 }
