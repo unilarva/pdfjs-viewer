@@ -12,15 +12,15 @@ function fixture(variant: "standard" | "legacy", jpeg: "old" | "new" = "new") {
   const base = `file:///audit/node_modules/pdfjs-dist/${variant === "legacy" ? "legacy/" : ""}build`;
   const input = { variant, displayUrl: `${base}/pdf.mjs`, workerUrl: `${base}/pdf.worker.mjs` };
   const canvas = `class Canvas{_createCanvas(width,height){return process.getBuiltinModule("module").createRequire("${input.displayUrl}")("@napi-rs/canvas").createCanvas(width,height)}}`;
-  const polyfill = `if(isNode){let nativeCanvas;try{const require=process.getBuiltinModule("module").createRequire("${input.displayUrl}");try{nativeCanvas=require("@napi-rs/canvas")}catch(error){}}catch(error){}}`;
+  const polyfill = `if(isNode){let nativeCanvas;try{let require=process.getBuiltinModule("module").createRequire("${input.displayUrl}");try{nativeCanvas=require("@napi-rs/canvas")}catch(error){}}catch(error){}}`;
   const factory = "async function(arg={}){var module=arg";
   const quit = ",quit=(code,reason)=>{throw reason}";
   const site = `;try{new URL(".","${input.workerUrl}").href}catch{}`;
-  const jbig2 = `const jbig2=${factory}${quit}${site}console.log.bind(console);var memory,heap,error=console.error.bind(console),ready=!1;function grow(){}};`;
+  const jbig2 = `let jbig2=${factory}${quit},heap,memory${site}console.log.bind(console);var error=console.error.bind(console),ready=!1,state;function grow(){}};`;
   const openjpeg =
     jpeg === "old"
-      ? `const jpeg=${factory},program="./this.program"${quit}${site}var memory,heap,log=console.log.bind(console),error=console.error.bind(console),ready=!1;function grow(){}};`
-      : `const jpeg=${factory}${site}var memory,log=console.log.bind(console),error=console.error.bind(console);function grow(){}};`;
+      ? `let jpeg=${factory},program="./this.program"${quit},heap,memory${site}var log=console.log.bind(console),error=console.error.bind(console),ready=!1,state;function grow(){}};`
+      : `let jpeg=${factory},memory${site}var log=console.log.bind(console),error=console.error.bind(console);function grow(){}};`;
   return {
     input,
     canvas,
@@ -90,12 +90,14 @@ test("Webpack display exemptions require the complete native canvas context", ()
     );
 });
 
-test("Webpack worker exemptions require bootstrap argument, quit, and console bindings", () => {
+test("Webpack worker exemptions require exact bootstrap bindings around the URL", () => {
   const f = fixture("standard");
   for (const source of [
     f.worker.replace("var module=arg", "var module=other"),
     f.worker.replace("throw reason", "throw code"),
     f.worker.replace("console.error.bind", "console.warn.bind"),
+    f.worker.replace(",heap,memory", ",heap,memory=unexpected()"),
+    f.worker.replace(`new URL(".",`, `new URL("./other",`),
     f.worker.replace(f.jbig2, `globalThis.unrelated="${f.input.workerUrl}";`),
   ])
     assert.throws(

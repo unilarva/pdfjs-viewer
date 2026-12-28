@@ -22,7 +22,8 @@ export function validateWebpackPdfjsFileUrls({ source, file, variant, displayUrl
   const id = String.raw`[A-Za-z_$][\w$]*`;
   const url = String.raw`"(?<url>file:\/\/[^"\\]+)"`;
   const requireModule = String.raw`process\.getBuiltinModule\("module"\)\.createRequire\(${url}\)`;
-  const factory = String.raw`const ${id}=async function\((?<arg>${id})=\{\}\)\{var ${id}=\k<arg>`;
+  // Match the pinned Webpack minifier's declarations around the same upstream URL sites.
+  const factory = String.raw`let ${id}=async function\((?<arg>${id})=\{\}\)\{var ${id}=\k<arg>`;
   const quit = String.raw`,${id}=\(${id},(?<thrown>${id})\)=>\{throw \k<thrown>\}`;
   const workerSite = String.raw`;try\{new URL\("\.",${url}\)\.href\}catch\{\}`;
   const displayRules = [
@@ -32,21 +33,21 @@ export function validateWebpackPdfjsFileUrls({ source, file, variant, displayUrl
     ],
     [
       "Node polyfill",
-      String.raw`if\(${id}\)\{let (?<canvas>${id});try\{const (?<require>${id})=${requireModule};try\{\k<canvas>=\k<require>\("@napi-rs/canvas"\)\}catch\(`,
+      String.raw`if\(${id}\)\{let (?<canvas>${id});try\{let (?<require>${id})=${requireModule};try\{\k<canvas>=\k<require>\("@napi-rs/canvas"\)\}catch\(`,
     ],
   ];
   const workerRules = [
     [
       "JBig2",
-      String.raw`${factory}${quit}${workerSite}console\.log\.bind\(console\);var ${id},${id},${id}=console\.error\.bind\(console\),${id}=!1;function `,
+      String.raw`${factory}${quit},${id},${id}${workerSite}console\.log\.bind\(console\);var ${id}=console\.error\.bind\(console\),${id}=!1,${id};function `,
     ],
     [
       "OpenJPEG",
-      String.raw`${factory},${id}="\./this\.program"${quit}${workerSite}var ${id},${id},${id}=console\.log\.bind\(console\),${id}=console\.error\.bind\(console\),${id}=!1;function `,
+      String.raw`${factory},${id}="\./this\.program"${quit},${id},${id}${workerSite}var ${id}=console\.log\.bind\(console\),${id}=console\.error\.bind\(console\),${id}=!1,${id};function `,
     ],
     [
       "OpenJPEG",
-      String.raw`${factory}${workerSite}var ${id},${id}=console\.log\.bind\(console\),${id}=console\.error\.bind\(console\);function `,
+      String.raw`${factory},${id}${workerSite}var ${id}=console\.log\.bind\(console\),${id}=console\.error\.bind\(console\);function `,
     ],
   ];
   const rules = file === "consumer.js" ? displayRules : file === "worker.js" ? workerRules : [];
